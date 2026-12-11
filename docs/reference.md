@@ -55,10 +55,11 @@ The menu also shows the GPU backend and the name of the GPU.
 | **Page Down**, **Page Up**, with the pointer on a plot | Go to the next or the previous page of channels. |
 | Click a stream row | Connect the stream. For a connected stream, bring its plot to the front. |
 | Right-click a connected stream row | Open the menu to disconnect the stream, or to change how the viewer treats it. |
+| Right-click the tab of a stream plot | Open the menu to disconnect the stream. |
 | Click a channel name in a plot | Keep the highlight on that lane. Click again to remove it. |
 | Drag a channel name or a row of the **Channels** list | Add the channel to a combined plot. |
 | Right-click the file name template | Reset the template to the default. |
-| Ctrl+click a slider | Type a value. |
+| Double-click or Ctrl+click a slider or a number | Type a value. Push **Enter** to apply it, or **Esc** to cancel. On the replay position slider, a click seeks: use Ctrl+click to type a time. |
 
 ## Filename template fields
 

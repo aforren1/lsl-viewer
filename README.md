@@ -20,7 +20,7 @@ The [tutorial](docs/getting-started.md) has the installation notes for each syst
 
 - A stacked montage with one named lane for each channel, or a shared-axis overlay.
 - A raster (heatmap) mode for 32 to 256 channels or more.
-- Pages of channels, a gain for each channel, and an auto-fit.
+- Pages of channels, one lane scale for each channel type with defaults by unit, and an auto-fit over all pages.
 - Combined plots that show channels of several streams on one time axis.
 - Locked time axes, so that all plots pan and zoom together.
 - Dropouts that show as gaps at their real position in time.

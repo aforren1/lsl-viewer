@@ -107,7 +107,6 @@ public:
         locsDefault_   = locs_;
 
         chanGain_.assign(channels_, 1.0f);   // per-channel display gain (render-only)
-        chanAmp_.assign(channels_, 0.0f);    // measured µV amplitude (render-only)
 
         chunkSamples_ = std::max<std::size_t>(1024, (std::size_t)(rate * 0.5));
 
@@ -184,7 +183,6 @@ public:
     }
     void unfreeze() { frozen_.store(false, std::memory_order_release); }
     std::vector<float>&  chanGain()   { return chanGain_; }   // per-channel display gain
-    std::vector<float>&  chanAmp()    { return chanAmp_; }    // measured µV amplitude
     bool          anchored() const { return anchored_.load(std::memory_order_acquire); }
     double        time0()    const { return t0_.load(std::memory_order_acquire); }
     // Seconds since the last chunk arrived (for a "temporarily missing" indicator).
@@ -389,6 +387,8 @@ public:
     const std::vector<std::string>& types() const {
         return metaReady_.load(std::memory_order_acquire) ? types_ : typesDefault_;
     }
+    // True once labels(), units() and types() hold the stream's metadata, not the defaults.
+    bool metaReady() const { return metaReady_.load(std::memory_order_acquire); }
     const std::vector<ChanLoc>& locs() const {
         return metaReady_.load(std::memory_order_acquire) ? locs_ : locsDefault_;
     }
@@ -940,7 +940,7 @@ private:
     float               notchHzApplied_ = -1.0f, lpHzApplied_ = -1.0f;
 
     // Render-thread-only display state (one plot per source).
-    std::vector<float>  chanGain_, chanAmp_;
+    std::vector<float>  chanGain_;
 
     std::atomic<bool>   anchored_{false};
     std::atomic<double> t0_{0.0};

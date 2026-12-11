@@ -176,8 +176,9 @@ before treating any detail as current.
   producer pulling via `pull_chunk_multiplexed`; the time-axis anchor and `time_correction()`
   refresh live here, and channel labels come from `stream_info.desc()`.
 - **Display paths** (`src/main.cpp`) — `MinMaxSummary::read()` + `PlotShaded` envelope with a
-  raw `PlotLine` zoomed-in path, plus the marker overlay, heatmap/raster view, per-channel
-  gains, spectrum, spectrogram, and ERP views.
+  raw `PlotLine` zoomed-in path, plus the marker overlay, heatmap/raster view, lane scales per
+  channel type and unit (`src/lane_scale.hpp`) with per-channel gains, spectrum, spectrogram,
+  and ERP views.
 - **Marker / irregular streams** — detected via `cf_string` / `nominal_srate() == 0`, with a
   separate marker path (`MarkerSource`) and a sample-and-hold path for irregular numeric streams.
 - **FFT / spectrogram** — KissFFT (`src/fft.hpp`), rate-limited recompute, STFT spectrogram.

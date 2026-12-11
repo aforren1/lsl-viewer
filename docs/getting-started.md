@@ -75,7 +75,7 @@ To stop the demo streams, select **Tools > Emit demo streams** again.
 
 ## Next steps
 
-- To use your own devices, see [View streams](view-streams.md).
+- To see your own data streams, see [View streams](view-streams.md).
 - To name the files for a study, see [Record and replay](record-and-replay.md).
 - To start the recording from an experiment script, see [Control the recording from a script](remote-control.md).
 - If the viewer does not show the streams of a different machine, see [Troubleshooting](troubleshooting.md).

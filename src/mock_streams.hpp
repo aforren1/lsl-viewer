@@ -201,7 +201,7 @@ inline void MockStreams::run() {
                 const double u = std::fmod(t, CHIRP_SWEEP) / CHIRP_SWEEP;
                 const double finst = CHIRP_F0 + (CHIRP_F1 - CHIRP_F0) * u;
                 chirpPhase += TWO_PI * finst / CHIRP_SR;
-                buf[s] = 40.0f * float(std::sin(chirpPhase));   // <90 so it fits the default lane (gainUv 150)
+                buf[s] = 40.0f * float(std::sin(chirpPhase));   // untyped, no unit: its lane scale is fitted to it
             }
             chirpPhase = std::fmod(chirpPhase, TWO_PI);
             chirpOut.push_chunk_multiplexed(buf, gridTs(want, CHIRP_SR));

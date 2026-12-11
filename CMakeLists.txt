@@ -318,6 +318,9 @@ if(LSL_VIEWER_TESTS)
   add_executable(drift_map_test tests/drift_map_test.cpp)
   target_include_directories(drift_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME drift_map COMMAND drift_map_test)
+  add_executable(lane_scale_test tests/lane_scale_test.cpp)
+  target_include_directories(lane_scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME lane_scale COMMAND lane_scale_test)
 endif()
 
 # Link-time optimization for shipping builds — trims unreferenced library code

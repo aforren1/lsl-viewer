@@ -20,7 +20,7 @@ A workspace is a saved view with a name. Use one workspace for each setup or stu
 | A workspace holds | A workspace does not hold |
 |---|---|
 | The connected streams | The theme |
-| The filters, the channels, and the gains of each stream | The UI scale |
+| The filters, the channels, and the lane scales of each stream | The UI scale |
 | The open analysis windows and combined plots | The recording folder and the file name template |
 | The window layout | |
 

@@ -36,6 +36,7 @@
 
 #include "combined_plot.hpp"
 #include "hf_stream_source.hpp"
+#include "lane_scale.hpp"
 #include "mock_streams.hpp"
 #include "recorder.hpp"
 #include "remote_control.hpp"
@@ -255,6 +256,23 @@ static bool keyMatches(const Src& s, const std::string& key) {
     return key.size() == sid.size() + 1 + nm.size() && key.compare(0, sid.size(), sid) == 0 &&
            key[sid.size()] == '|' && key.compare(sid.size() + 1, nm.size(), nm) == 0;
 }
+// Same-named streams need separate windows, so the stream plot of the Nth one gets " #N" (N = this + 1;
+// 0: no suffix). Window IDs, the rail's focus click, and the combined plot labels must agree, so all
+// count here.
+template <class Srcs, class Src>
+static int dupIndexOf(const Srcs& srcs, const Src& s) {
+    int dup = 0;
+    for (const auto& p : srcs) {
+        if (p.get() == &s) break;
+        if (p->name() == s.name()) ++dup;
+    }
+    return dup;
+}
+template <class Srcs, class Src>
+static std::string plotWindowId(const Srcs& srcs, const Src& s) {
+    const int dup = dupIndexOf(srcs, s);
+    return dup ? s.name() + " #" + std::to_string(dup + 1) : s.name();
+}
 
 // Per-stream override of the marker-vs-data classification (keyed by stream key). Present = the user
 // explicitly chose (true = marker, false = data); absent = follow the isMarkerStream() default.
@@ -381,31 +399,48 @@ struct PlotScratch {
     std::vector<MarkerEvent> markers; // merged enabled marker events for this plot
     std::vector<float>       raster;  // channels x pixels p2p image (raster mode)
     std::vector<int>         pmap;    // raster: pixel-column -> summary-bin index
-    std::vector<float>       ampScratch;  // reorderable copy for on-demand Auto-gain amplitude
+    std::vector<float>       ampScratch;  // reorderable copy for a scale group fit (Auto)
     std::vector<double>      xShared;      // raw-path time axis, built once per frame (same for every channel)
     std::vector<HfStreamSource::BreakMark> breaks;   // replay seek / loop marks in view
     std::vector<int>         laneSlot;     // drawSourceLanes: lane slot per drawn channel
     std::vector<float>       laneGain;     // drawSourceLanes: value multiplier per drawn channel
-    std::vector<float>       ampOut;       // drawSourceLanes: measured amplitude per drawn channel
+    std::vector<float>       ampOut;       // scale group fit: amplitude per channel of the group
     std::vector<const char*> legend;       // drawSourceLanes: overlay item label per drawn channel
     std::vector<std::pair<double, double>> bands;    // dropout intervals in display time
 };
 
-// Wide enough for one stream that mixes 100 uV EEG with a +/- 600000 uV microphone input
-// (a gain near 1e-4), and for streams whose units put signals far from 150 per lane.
+// Wide enough for one channel far off the scale of its group: a microphone input typed as EEG.
 constexpr float kChanGainMin = 1e-4f, kChanGainMax = 1e4f;
-constexpr float kLaneGainMin = 1e-3f, kLaneGainMax = 1e7f;
+// The range of a group's scale control, as a factor either side of its start scale or its last
+// Auto result: wide enough for any drag, narrow enough that a drag still has a usable speed.
+constexpr float kGroupScaleRange = 1e4f;
 // ImGui divides a logarithmic drag's speed by (max - min) and spreads that over the whole log
 // range, so the speed has to grow with the range. This keeps the 4e-4 decades a pixel the old
 // 0.01..100 field had (about 11 px per 0.01 at 1x; Shift is 10x faster).
 static const float kChanGainDragSpeed =
     4e-4f * (kChanGainMax - kChanGainMin) / std::log10(kChanGainMax / kChanGainMin);
 
+// The channels of one type and unit in a stream plot, all drawn at one lane scale.
+struct ScaleGroup {
+    std::string type, unit;    // the channel's own type and unit; either can be empty
+    float scale = 0.0f;        // unit value per lane height; 0: not fitted yet (drawn at 1)
+    float ref   = 0.0f;        // the center of the control's range: the start scale, then each Auto
+    lane_scale::DisplayUnit disp;   // prefix for the control, kept while it is being edited
+};
+constexpr int kAutoNone = -1, kAutoAll = -2;
+
 struct DisplayOpts {
     float history     = 10.0f;
     bool  stacked     = true;   // EEG-style montage (vs shared-axis overlay)
     bool  raster      = false;  // many-channel mode: one heatmap (color=p2p) vs N line series
-    float gainUv      = 150.0f; // µV mapped to one lane height (stacked)
+    std::vector<ScaleGroup> groups;        // stacked lane scales, one per channel type and unit
+    std::vector<int>        groupOf;       // channel -> index in groups
+    bool  groupsFinal = false;             // groups built from the stream's metadata, not its defaults
+    std::vector<lane_scale::Saved> savedScales;   // from a workspace, applied when the groups are built
+    float legacyGain  = 0.0f;              // "gain=" of an old workspace, if not its default
+    int   autoReq     = kAutoNone;         // transient: Auto clicked for this group, or kAutoAll
+    double nextFirstFit = 0.0;             // ImGui time of the next try to fit a group without a scale
+    double viewMin = 0.0, viewMax = 0.0;   // the plot's x range last frame, for Auto (not persisted)
     float spacing     = 0.0f;   // vertical offset between channels (overlay)
     bool  highpass    = true;   // high-pass STAGE on/off (independent of notch/low-pass/reference)
     float hpHz        = 0.5f;   // running high-pass cutoff (Hz)
@@ -427,7 +462,6 @@ struct DisplayOpts {
     float lastPlotPx = 0.0f;               // last frame's plot width (px) — for edge pixel-snapping
     bool  overlayYFit = true;              // overlay mode: auto-fit Y once (on entry / scale change), then free
     bool  synced      = false;             // pushed our filter/reference state to the source yet?
-    bool  autoGainReq = false;             // transient: Auto-gain clicked; measure amplitude this frame (not persisted)
     int   hlLocked    = -1;                // channel whose lane highlight was pinned by a label click (not persisted)
     int   laneDrag    = -1;                // channel whose lane label the left button went down on (not persisted)
 };
@@ -444,13 +478,21 @@ static double wsField(const std::string& p, const char* key, double def) {
 static std::string serializeOpts(const DisplayOpts& o) {
     char b[320];
     std::snprintf(b, sizeof b,
-        "hist=%.3f stk=%d ras=%d gain=%.3f spc=%.3f hp=%d hphz=%.4f no=%d nohz=%.1f "
+        "hist=%.3f stk=%d ras=%d spc=%.6g hp=%d hphz=%.4f no=%d nohz=%.1f "
         "lp=%d lphz=%.1f ref=%d refc=%d lw=%.2f ovm=%d cfg=%d pg=%d pgn=%d pgi=%d nch=%zu",
-        o.history, o.stacked ? 1 : 0, o.raster ? 1 : 0, o.gainUv, o.spacing, o.highpass ? 1 : 0,
+        o.history, o.stacked ? 1 : 0, o.raster ? 1 : 0, o.spacing, o.highpass ? 1 : 0,
         o.hpHz, o.notch ? 1 : 0, o.notchHz, o.lowpass ? 1 : 0, o.lpHz, o.refMode, o.refChan,
         o.lineWidth, o.overlayMarkers ? 1 : 0, o.cfgShown ? 1 : 0,
         o.paginate ? 1 : 0, o.pageSize, o.page, o.visible.size());
     std::string s = b;
+    // Groups not built yet (the stream did not connect): keep what the workspace had.
+    s += " scl=";
+    if (o.groupsFinal) {
+        for (const ScaleGroup& g : o.groups)
+            if (g.scale > 0.0f) lane_scale::appendSaved(s, g.type, g.unit, g.scale);
+    } else {
+        for (const auto& g : o.savedScales) lane_scale::appendSaved(s, g.type, g.unit, g.scale);
+    }
     s += " vis=";
     for (std::size_t i = 0; i < o.visible.size(); ++i) if (o.visible[i]) { s += std::to_string(i); s += ','; }
     return s;
@@ -460,7 +502,11 @@ static DisplayOpts parseOpts(const std::string& p) {
     o.history   = (float)wsField(p, "hist", o.history);
     o.stacked   = wsField(p, "stk",  1) != 0;
     o.raster    = wsField(p, "ras",  0) != 0;
-    o.gainUv    = (float)wsField(p, "gain", o.gainUv);
+    // Before lane scales per type and unit, one "gain=" applied to every channel. Its default
+    // (150) is dropped so the defaults per type apply; another value was the user's choice.
+    if (const double g = wsField(p, "gain", 150.0); g > 0.0 && std::fabs(g - 150.0) > 1e-3) o.legacyGain = (float)g;
+    if (const size_t sp = (" " + p).find(" scl="); sp != std::string::npos)
+        o.savedScales = lane_scale::parseSaved(std::string_view(p).substr(sp + 4));
     o.spacing   = (float)wsField(p, "spc",  o.spacing);
     o.highpass  = wsField(p, "hp",   1) != 0;
     o.hpHz      = (float)wsField(p, "hphz", o.hpHz);
@@ -525,6 +571,21 @@ void lslViewerParsePaging(const std::string& payload, bool& paginate, int& pageS
     const DisplayOpts o = parseOpts(payload);
     paginate = o.paginate; pageSize = o.pageSize; page = o.page; nch = (int)o.visible.size();
 }
+// The workspace payload of a plot with these lane scales, and the scales a payload reads back as.
+std::string lslViewerSerializeScales(const std::vector<lane_scale::Saved>& groups) {
+    DisplayOpts o;
+    o.groupsFinal = true;
+    for (const auto& g : groups) {
+        ScaleGroup n;
+        n.type = g.type; n.unit = g.unit; n.scale = g.scale;
+        o.groups.push_back(std::move(n));
+    }
+    return serializeOpts(o);
+}
+void lslViewerParseScales(const std::string& payload, std::vector<lane_scale::Saved>& groups, float& legacyGain) {
+    const DisplayOpts o = parseOpts(payload);
+    groups = o.savedScales; legacyGain = o.legacyGain;
+}
 #endif
 
 // A filter field at `width`. ImGui 1.93's Draw() shows an "incl -excl" hint in an empty field,
@@ -532,6 +593,36 @@ void lslViewerParsePaging(const std::string& payload, bool& paginate, int& pageS
 static bool drawFilter(ImGuiTextFilter& f, const char* label, float width) {
     ImGui::SetNextItemWidth(width);
     return f.Draw(label);
+}
+
+// A slider that also takes a typed value on a double-click, as a drag does. An ImGui 1.93 slider
+// opens its text field only on Ctrl+click, and the first click of a double-click moves the value
+// to the cursor, so a double-click put a wrong value in with no field to correct it. Here a
+// double-click puts back the value from before that click and opens the field. Typed values are
+// clamped: an out-of-range cutoff or window length is not a value the plots can use.
+template <class T>
+static bool typedSlider(const char* label, T* v, T lo, T hi, const char* fmt, ImGuiSliderFlags flags = 0) {
+    static ImGuiID s_id = 0;        // the slider clicked last, and its value before that click
+    static T       s_before{};
+    const T  before = *v;
+    const ImGuiID id = ImGui::GetID(label);
+    bool changed;
+    if constexpr (std::is_same_v<T, int>)
+        changed = ImGui::SliderInt(label, v, lo, hi, fmt, flags | ImGuiSliderFlags_AlwaysClamp);
+    else
+        changed = ImGui::SliderFloat(label, v, lo, hi, fmt, flags | ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemActivated()) {
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && s_id == id) {
+            *v = s_before;
+            changed = *v != before;
+            ImGui::ActivateItemByID(id);   // next frame, as the Enter key does
+            GImGui->NavNextActivateFlags = ImGuiActivateFlags_PreferInput;
+        } else {
+            s_id = id;
+            s_before = before;
+        }
+    }
+    return changed;
 }
 
 // An unrounded fill at data (fractional pixel) coordinates. Since ImGui 1.93 such edges are
@@ -1046,7 +1137,6 @@ struct LaneStyle {
     std::span<const float>       center;   // stacked: subtracted before the gain (auto-fit); empty: 0
     std::span<const int>         color;    // colormap index, also the plot item id
     std::span<const char* const> legend;   // overlay: item label
-    std::span<float>             amp;      // out, if not empty: robust half-range (Auto gain)
     std::span<float>             lo, hi;   // out, if not empty: min / max of the values read
 };
 
@@ -1115,13 +1205,6 @@ static void drawSourceLanes(HfStreamSource& s, std::span<const int> chans, std::
             LSL_ZONE("envelope");
             sc.mn.resize(n); sc.mx.resize(n);
             summ.binValues(espan, c, sc.mn.data(), sc.mx.data());
-            if (!st.amp.empty() && n > 0) {              // measure amplitude only on request
-                sc.ampScratch.resize(n);
-                for (int i = 0; i < n; ++i) sc.ampScratch[i] = 0.5f * (float)(sc.mx[i] - sc.mn[i]);
-                const int q = std::min(n - 1, (int)(0.8 * n));
-                std::nth_element(sc.ampScratch.begin(), sc.ampScratch.begin() + q, sc.ampScratch.begin() + n);
-                st.amp[k] = sc.ampScratch[q];
-            }
             if (!st.lo.empty() && n > 0) {
                 double a = sc.mn[0], b = sc.mx[0];
                 for (int i = 1; i < n; ++i) { a = std::min(a, sc.mn[i]); b = std::max(b, sc.mx[i]); }
@@ -1155,16 +1238,6 @@ static void drawSourceLanes(HfStreamSource& s, std::span<const int> chans, std::
             LSL_ZONE("raw");
             sc.y.resize(std::max(n, 0));
             for (int j = 0; j < n; ++j) sc.y[j] = rawP[(std::size_t)j * (std::size_t)C + c];
-            if (!st.amp.empty() && n > 0) {              // robust half-range from raw samples
-                sc.ampScratch.resize(n);
-                for (int i = 0; i < n; ++i) sc.ampScratch[i] = (float)sc.y[i];
-                const int qlo = std::clamp((int)(0.1 * n), 0, n - 1);
-                const int qhi = std::clamp((int)(0.9 * n), 0, n - 1);
-                std::nth_element(sc.ampScratch.begin(), sc.ampScratch.begin() + qlo, sc.ampScratch.begin() + n);
-                const float ylo = sc.ampScratch[qlo];
-                std::nth_element(sc.ampScratch.begin() + qlo, sc.ampScratch.begin() + qhi, sc.ampScratch.begin() + n);
-                st.amp[k] = 0.5f * (sc.ampScratch[qhi] - ylo);
-            }
             if (!st.lo.empty() && n > 0) {
                 double a = sc.y[0], b = sc.y[0];
                 for (int i = 1; i < n; ++i) { a = std::min(a, sc.y[i]); b = std::max(b, sc.y[i]); }
@@ -1277,6 +1350,187 @@ static void streamPlotDropTarget(const HfStreamSource& s) {
     ImPlot::EndDragDropTarget();
 }
 
+#ifdef LSL_VIEWER_TESTS
+// Per stream plot, by stream name, as drawn last frame: the scale bar (shown, its text) and the
+// scale of each group.
+struct ScaleProbe { bool barShown = false; std::string barLabel; std::vector<std::pair<std::string, float>> groups; };
+static std::unordered_map<std::string, ScaleProbe> g_scaleProbes;
+bool lslViewerScaleProbe(const char* name, bool& barShown, std::string& barLabel,
+                         std::vector<std::pair<std::string, float>>& groups) {
+    const auto it = g_scaleProbes.find(name);
+    if (it == g_scaleProbes.end()) return false;
+    barShown = it->second.barShown; barLabel = it->second.barLabel; groups = it->second.groups;
+    return true;
+}
+#endif
+
+// ---- Lane scale groups ----------------------------------------------------------------------
+// One group per channel type and unit, at the workspace's scale, else the default for its type
+// and unit, else 0 to fit the first data. Built again when the metadata arrives: the types and
+// units before it are placeholders. An untyped channel does not take the stream's type for its
+// default: an EEG stream can carry an untyped trigger or microphone input in volts.
+static void buildScaleGroups(int C, bool meta, const std::vector<std::string>& types,
+                             const std::vector<std::string>& units, DisplayOpts& o) {
+    if ((int)o.groupOf.size() == C && o.groupsFinal == meta) return;
+    o.groups.clear();
+    o.groupOf.assign((std::size_t)C, 0);
+    for (int c = 0; c < C; ++c) {
+        static const std::string kNone;
+        const std::string& type = c < (int)types.size() ? types[(std::size_t)c] : kNone;
+        const std::string& unit = c < (int)units.size() ? units[(std::size_t)c] : kNone;
+        std::size_t g = 0;
+        while (g < o.groups.size() && (o.groups[g].type != type || o.groups[g].unit != unit)) ++g;
+        if (g == o.groups.size()) {
+            ScaleGroup n;
+            n.type = type; n.unit = unit;
+            const float def = (float)lane_scale::defaultScale(type, unit);
+            n.scale = def;
+            for (const auto& sv : o.savedScales)
+                if (sv.type == type && sv.unit == unit) { n.scale = sv.scale; break; }
+            if (n.scale == def && o.legacyGain > 0.0f) n.scale = o.legacyGain;
+            n.ref = n.scale;
+            o.groups.push_back(std::move(n));
+        }
+        o.groupOf[(std::size_t)c] = (int)g;
+    }
+    o.groupsFinal = meta;
+    o.autoReq = kAutoNone;   // a group index of the old layout
+}
+static void buildScaleGroups(const HfStreamSource& s, DisplayOpts& o) {
+    buildScaleGroups(s.channels(), s.metaReady(), s.types(), s.units(), o);
+}
+#ifdef LSL_VIEWER_TESTS
+// A workspace payload as a stream plot with these channel types and units loads it: the scale of
+// each group, in the order the plot lists them.
+std::vector<float> lslViewerRestoreScales(const std::string& payload, const std::vector<std::string>& types,
+                                          const std::vector<std::string>& units) {
+    DisplayOpts o = parseOpts(payload);
+    buildScaleGroups((int)types.size(), true, types, units, o);
+    std::vector<float> out;
+    for (const ScaleGroup& g : o.groups) out.push_back(g.scale);
+    return out;
+}
+#endif
+// Value units per lane height of channel c: its group's scale, or 1 until the group is fitted.
+static float laneScaleOf(const DisplayOpts& o, int c) {
+    const float v = o.groups[(std::size_t)o.groupOf[(std::size_t)c]].scale;
+    return v > 0.0f ? v : 1.0f;
+}
+// The summary bins of `s` that a fit reads: those under the plot's x range [tMin, tMax] as last
+// drawn (Auto fits what is on screen, also after a pause and a pan), else (tMax <= tMin) the
+// newest `seconds`. Both end at the newest data, or at a frozen head while paused.
+static MinMaxSummary::Span fitSpan(const HfStreamSource& s, const MinMaxSummary& summ, double tMin, double tMax,
+                                   double seconds, std::uint64_t headFreeze) {
+    const int    B    = s.binSamples();
+    const double rate = s.srate();
+    if (B <= 0 || rate <= 0.0) return {};
+    double end = (double)(headFreeze ? headFreeze : s.head());
+    if (tMax > tMin) {
+        const double i0 = (s.oldFrameTime(tMin) - s.time0()) / s.dt();
+        const double i1 = (s.oldFrameTime(tMax) - s.time0()) / s.dt();
+        if (i1 <= 0.0 || i0 >= end) return {};   // all before the data, or all after it (a stalled stream)
+        end     = std::min(end, i1);
+        seconds = (end - std::max(i0, 0.0)) / rate;
+    }
+    const std::size_t bins = std::max<std::size_t>(2, (std::size_t)(seconds * rate / B) + 1);
+    return summ.span(bins, (std::uint64_t)std::ceil(end / B));   // past the newest bin: up to it
+}
+#ifdef LSL_VIEWER_TESTS
+static std::vector<HfStreamSource*> g_testSources;   // the connected sources, set each frame
+int lslViewerFitSpanBins(const char* name, double tMin, double tMax) {
+    for (HfStreamSource* s : g_testSources)
+        if (s->name() == name) return fitSpan(*s, s->summary(), tMin, tMax, 2.0, 0).n;
+    return -1;
+}
+#endif
+// Fits group g (see fitSpan for the window), from the summary the plot draws: the robust
+// amplitude of each of its enabled channels on every page, or of all of its channels when none
+// is enabled. The control's range is centered on the result. False: no data with a range.
+static bool fitScaleGroup(HfStreamSource& s, DisplayOpts& o, int g, bool filtered, double tMin, double tMax,
+                          double seconds, std::uint64_t headFreeze, PlotScratch& sc) {
+    const int C = s.channels();
+    MinMaxSummary& summ = filtered ? s.summaryHp() : s.summary();
+    const MinMaxSummary::Span sp = fitSpan(s, summ, tMin, tMax, seconds, headFreeze);
+    if (sp.n < 2) return false;
+    sc.mn.resize((std::size_t)sp.n); sc.mx.resize((std::size_t)sp.n);
+    sc.ampOut.clear();
+    bool anyOn = false;
+    for (int c = 0; c < C && !anyOn; ++c) anyOn = o.groupOf[(std::size_t)c] == g && o.visible[(std::size_t)c];
+    for (int c = 0; c < C; ++c) {
+        if (o.groupOf[(std::size_t)c] != g || (anyOn && !o.visible[(std::size_t)c])) continue;
+        summ.binValues(sp, c, sc.mn.data(), sc.mx.data());
+        sc.ampOut.push_back(lane_scale::laneAmplitude(sc.mn.data(), sc.mx.data(), sp.n, sc.ampScratch));
+    }
+    const float v = lane_scale::groupScale(sc.ampOut);
+    if (v <= 0.0f) return false;
+    o.groups[(std::size_t)g].scale = o.groups[(std::size_t)g].ref = v;
+    return true;
+}
+// Whether every lane on the page is drawn at one scale (one group, and no channel gain if `gain`
+// applies): then a scale bar or a color bar can name it. Returns that group, or -1.
+static int uniformPageGroup(const DisplayOpts& o, const std::vector<int>& visIdx, const std::vector<float>* gain) {
+    int g = -1;
+    for (const int c : visIdx) {
+        const int cg = o.groupOf[(std::size_t)c];
+        if ((g >= 0 && cg != g) || (gain && std::fabs((*gain)[(std::size_t)c] - 1.0f) > 0.005f)) return -1;
+        g = cg;
+    }
+    return (g >= 0 && o.groups[(std::size_t)g].scale > 0.0f) ? g : -1;
+}
+
+// One lane scale control: the value one lane height shows, then Auto. The number shows with an
+// SI prefix ("150 uV"), kept while it is edited so a typed value means what it shows. `ref`
+// centers the range (0: no default and no data yet). Returns true when Auto is clicked.
+// `type` names the row. Not the stream type for an untyped group: its default does not come from
+// it either, so the row would look like a second scale for that type.
+static bool scaleRowUi(int id, const std::string& type, const std::string& unit, float& scale, float ref,
+                       lane_scale::DisplayUnit& disp) {
+    char label[96], fmt[48];
+    ImGui::PushID(id);
+    const char* name = !type.empty() ? type.c_str() : "(no type)";
+    // Auto first, at a fixed place: after the name, a long type ("Accelerometer") pushed it out
+    // of the strip. A long name now runs off the right edge instead; the tooltip has it in full.
+    const bool autoClicked = ImGui::SmallButton("Auto");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Fit the %s scale to all channels of this type in the plot, on all pages.", name);
+    ImGui::SameLine();
+    if (ref <= 0.0f) {
+        ImGui::TextDisabled("%s: fit at first data", name);
+    } else {
+        std::snprintf(label, sizeof label, "%s##scale", name);
+        if (ImGui::GetActiveID() != ImGui::GetID(label)) disp = lane_scale::displayUnit(scale > 0.0f ? scale : ref, unit);
+        const double mul = disp.mul;
+        const float  lo  = (float)(ref / kGroupScaleRange * mul), hi = (float)(ref * kGroupScaleRange * mul);
+        float v = (float)((scale > 0.0f ? scale : ref) * mul);
+        // A log drag stops at 10^-precision of its format, so "%.3g" could not reach a lo of 1e-4.
+        char num[8];
+        std::snprintf(num, sizeof num, "%%.%dg", std::clamp((int)std::ceil(-std::log10(lo)), 3, 9));
+        lane_scale::widgetFormat(disp, num, fmt, sizeof fmt);
+        ImGui::SetNextItemWidth(uiScaled(110));
+        // ImGui spreads a log drag's speed over (hi - lo), so it has to grow with the range.
+        const float speed = 4e-4f * (hi - lo) / std::log10(hi / lo);
+        if (ImGui::DragFloat(label, &v, speed, lo, hi, fmt, ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp) &&
+            v > 0.0f)
+            scale = (float)(v / mul);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s: the %s value of one lane height.\nDouble-click to type a value.",
+                              type.empty() ? "untyped channels" : type.c_str(), unit.empty() ? "a.u." : unit.c_str());
+    }
+    ImGui::PopID();
+    return autoClicked;
+}
+static void scaleGroupsUi(DisplayOpts& o) {
+    if (o.groups.size() > 1) {
+        if (ImGui::SmallButton("Auto all")) o.autoReq = kAutoAll;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Fit the scale of each channel type to its enabled channels, on all pages.");
+    }
+    for (int gi = 0; gi < (int)o.groups.size(); ++gi) {
+        ScaleGroup& g = o.groups[(std::size_t)gi];
+        if (scaleRowUi(gi, g.type, g.unit, g.scale, g.ref, g.disp)) o.autoReq = gi;
+    }
+}
+
 static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool followX,
                        std::uint64_t headFreeze, const AxisLock& lock,
                        const std::vector<MarkerStreamView>& markerViews, PlotScratch& sc) {
@@ -1315,7 +1569,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         o.pageSize = std::clamp(C, 1, 16);     // a narrow stream shows as one page, at full height
     }
     std::vector<float>& gain = s.chanGain();
-    std::vector<float>& amp  = s.chanAmp();
+    buildScaleGroups(s, o);
 
     // Plotted-channel index list — needed by both the config UI and the plot, so
     // compute it before the (collapsible) config strip.
@@ -1343,19 +1597,23 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
     if (ImGui::SmallButton("< hide")) o.cfgShown = false;   // hide to widen the plot
     ImGui::SameLine();
     if (ImGui::SmallButton("Reset view")) {   // restore default framing if a panel got unwieldy
-        o.history = 10.0f; o.gainUv = 150.0f; o.spacing = 0.0f;
+        o.history = 10.0f; o.spacing = 0.0f;
         std::fill(gain.begin(), gain.end(), 1.0f);   // per-channel gains -> unity
+        for (ScaleGroup& g : o.groups) {             // no default: fit the data again
+            g.scale = g.ref = (float)lane_scale::defaultScale(g.type, g.unit);
+        }
+        o.savedScales.clear(); o.legacyGain = 0.0f;
         o.overlayYFit = true;                        // re-fit the overlay Y next frame
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Restore history / gains / spacing to defaults\n(keeps filters and channel selection).");
+        ImGui::SetTooltip("Restore history / scales / gains / spacing to defaults\n(keeps filters and channel selection).");
     const bool displayOpen = ImGui::CollapsingHeader("Display");
     tour::anchor(tour::Step::filter, 1);
     if (displayOpen) {
         ImGui::SetNextItemWidth(uiScaled(110));
         // When axes are locked the History slider drives the SHARED window width, so any plot's
         // slider moves them all; otherwise it's this plot's own window.
-        ImGui::SliderFloat("History (s)", lock.on ? lock.history : &o.history, 1.0f, 60.0f, "%.0f");
+        typedSlider("History (s)", lock.on ? lock.history : &o.history, 1.0f, 60.0f, "%.0f");
         if (lock.on && ImGui::IsItemHovered()) ImGui::SetTooltip("shared while \"Lock time axes\" is on");
         ImGui::Checkbox("Stacked montage", &o.stacked);
         ImGui::BeginDisabled(!o.stacked);          // raster is a stacked-montage render style
@@ -1364,19 +1622,20 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             ImGui::SetTooltip("render the stacked montage as one heatmap (color = activity)\n"
                               "instead of N line lanes — far cheaper at high channel counts");
         ImGui::EndDisabled();
-        ImGui::BeginDisabled(!o.stacked);          // lane gain: stacked montage only
-        ImGui::SetNextItemWidth(uiScaled(110));
-        ImGui::SliderFloat("Gain/lane", &o.gainUv, kLaneGainMin, kLaneGainMax, "%.3g",
-                           ImGuiSliderFlags_Logarithmic);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("per-lane gain (%s)", streamUnit);
+        ImGui::BeginDisabled(!o.stacked);          // lane scales: stacked montage only
+        scaleGroupsUi(o);
         ImGui::EndDisabled();
         ImGui::BeginDisabled(o.stacked);           // channel spacing: overlay only
         ImGui::SetNextItemWidth(uiScaled(110));
-        if (ImGui::SliderFloat("Spacing", &o.spacing, 0.0f, 5000.0f, "%.0f")) o.overlayYFit = true;
+        // Up to a few lanes of the largest scale: a fixed range is far too wide for volts or tesla.
+        float spMax = 0.0f;
+        for (const ScaleGroup& g : o.groups) spMax = std::max(spMax, 4.0f * g.scale);
+        if (spMax <= 0.0f) spMax = 5000.0f;
+        if (typedSlider("Spacing", &o.spacing, 0.0f, std::max(spMax, o.spacing), "%.3g")) o.overlayYFit = true;
         ImGui::EndDisabled();
         ImGui::SetNextItemWidth(uiScaled(110));
         ImGui::BeginDisabled(o.raster);   // raster is a heatmap — no line traces to weight
-        ImGui::SliderFloat("Line width", &o.lineWidth, 0.5f, 4.0f, "%.1f");
+        typedSlider("Line width", &o.lineWidth, 0.5f, 4.0f, "%.1f");
         ImGui::EndDisabled();
         // Conditioning stages (re-reference -> high-pass -> notch -> low-pass) are each
         // INDEPENDENT — press any combination. The plot shows the conditioned signal
@@ -1386,7 +1645,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         ImGui::SameLine();
         ImGui::BeginDisabled(!o.highpass);
         ImGui::SetNextItemWidth(uiScaled(90));
-        if (ImGui::SliderFloat("##hpcut", &o.hpHz, 0.1f, 5.0f, "%.2f Hz",
+        if (typedSlider("##hpcut", &o.hpHz, 0.1f, 5.0f, "%.2f Hz",
                                ImGuiSliderFlags_Logarithmic))
             s.setHighpassHz(o.hpHz);
         ImGui::EndDisabled();
@@ -1398,7 +1657,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         ImGui::SameLine();
         ImGui::BeginDisabled(!o.notch);
         ImGui::SetNextItemWidth(uiScaled(60));
-        if (ImGui::SliderFloat("##notchhz", &o.notchHz, 45.0f, 65.0f, "%.0f Hz")) s.setNotchHz(o.notchHz);
+        if (typedSlider("##notchhz", &o.notchHz, 45.0f, 65.0f, "%.0f Hz")) s.setNotchHz(o.notchHz);
         ImGui::SameLine();
         const bool is50 = o.notchHz < 55.0f;
         if (ImGui::SmallButton(is50 ? "60" : "50")) {   // quick mains toggle (label = target)
@@ -1413,7 +1672,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         ImGui::SameLine();
         ImGui::BeginDisabled(!o.lowpass);
         ImGui::SetNextItemWidth(uiScaled(90));
-        if (ImGui::SliderFloat("##lphz", &o.lpHz, 5.0f, 120.0f, "%.0f Hz",
+        if (typedSlider("##lphz", &o.lpHz, 5.0f, 120.0f, "%.0f Hz",
                                ImGuiSliderFlags_Logarithmic)) s.setLowpassHz(o.lpHz);
         ImGui::EndDisabled();
         // Re-reference montage — the FIRST stage of the conditioned chain (reference ->
@@ -1425,7 +1684,9 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             ImGui::SetTooltip("re-reference the montage: subtract the common average (CAR,\n"
                               "over the EEG channels only) or a chosen channel from every channel");
         if (o.refMode == 2) {
-            ImGui::SameLine(); ImGui::SetNextItemWidth(uiScaled(90));
+            // Own line, full width: beside the mode combo it ran out of the strip, and a long
+            // channel name was cut to a few letters.
+            ImGui::SetNextItemWidth(-FLT_MIN);
             if (o.refChan >= C) o.refChan = 0;
             const char* rc = (o.refChan < (int)labels.size()) ? labels[o.refChan].c_str() : "ch";
             if (ImGui::BeginCombo("##refch", rc)) {
@@ -1435,6 +1696,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
                     }
                 ImGui::EndCombo();
             }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reference channel: %s", rc);
         }
     }
     if (ImGui::CollapsingHeader("Channels")) {
@@ -1468,12 +1730,9 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
     }
 
     if (o.stacked && !o.raster && ImGui::CollapsingHeader("Channel gains")) {
-        // Fit each lane from measured amplitude. Deferred to the plot pass below (which has the
-        // sample data on whichever path it draws) so it works in raw mode too, not only on the
-        // envelope path, and so the per-channel amplitude isn't measured every frame.
-        if (ImGui::SmallButton("Auto")) o.autoGainReq = true;
-        ImGui::SameLine();
+        // Manual only: Auto fits a whole channel type (Display), which keeps its channels comparable.
         if (ImGui::SmallButton("Reset")) for (int j = 0; j < show; ++j) gain[sc.visIdx[j]] = 1.0f;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Set the gains of the channels on this page to 1.");
         for (int j = 0; j < show; ++j) {
             const int c = sc.visIdx[j];
             ImGui::PushID(c);
@@ -1481,6 +1740,9 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             // The format's precision is also ImGui's zero on the log scale: 4 digits reach 1e-4.
             ImGui::DragFloat(labels[c].c_str(), &gain[c], kChanGainDragSpeed, kChanGainMin, kChanGainMax,
                              "%.4gx", ImGuiSliderFlags_Logarithmic);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Multiplies this lane on top of the scale of its channel type.\n"
+                                  "Double-click to type a value.");
             ImGui::PopID();
         }
     }
@@ -1547,7 +1809,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         }
         // The offset lies within half the round trip it was measured over, so that is the bound.
         if (const double rtt = s.clockUncertainty(); rtt >= 0.0)
-            ImGui::Text("clock offset: %+.2f ms (+/- %.3f ms)", s.clockOffset() * 1000.0, rtt * 500.0);
+            ImGui::TextWrapped("clock offset: %+.2f ms (+/- %.3f ms)", s.clockOffset() * 1000.0, rtt * 500.0);   // wider than a strip with a scrollbar
         else
             ImGui::Text("clock offset: %+.2f ms", s.clockOffset() * 1000.0);
         if (ImGui::IsItemHovered())
@@ -1560,7 +1822,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("LSL_DRIFT_CORR=0: sample i is drawn at t0 + i / nominal rate.");
             } else {
-                ImGui::Text("drift correction: %+.1f ppm, %+.2f ms", s.driftPpm(), s.driftMs());
+                ImGui::TextWrapped("drift correction: %+.1f ppm, %+.2f ms", s.driftPpm(), s.driftMs());
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("The time axis follows the stream's own timestamps, mapped to the\n"
                                       "local clock: the rate correction now applied, and the total\n"
@@ -1591,6 +1853,27 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
         ImGui::TextUnformatted("waiting for data...");
         ImGui::EndChild();
         return;
+    }
+    // Lane scales: Auto over the plot's x range, and a first fit for a group with no default. The
+    // first fit waits 4 s and reads the newest 2 s, so the high-pass start transient (a DC offset
+    // decaying) does not set it; a group with no range yet (a flat line) tries again each second,
+    // not each frame. Also before the metadata: if it never arrives, the placeholder group must
+    // still get a scale.
+    {
+        const bool   filt = o.highpass || o.notch || o.lowpass || (o.refMode != 0);
+        const double hist = lock.on ? (double)*lock.history : (double)o.history;
+        const double have = s.srate() > 0.0 ? (double)s.head() / s.srate() : 0.0;
+        const double now  = ImGui::GetTime();
+        const bool   tryFirst = have >= 4.0 && now >= o.nextFirstFit;
+        bool missed = false;
+        for (int g = 0; g < (int)o.groups.size(); ++g) {
+            if (o.autoReq == kAutoAll || o.autoReq == g)
+                fitScaleGroup(s, o, g, filt, o.viewMin, o.viewMax, hist, headFreeze, sc);
+            else if (o.groups[(std::size_t)g].scale <= 0.0f && tryFirst)
+                missed |= !fitScaleGroup(s, o, g, filt, 0.0, 0.0, 2.0, headFreeze, sc);
+        }
+        if (missed) o.nextFirstFit = now + 1.0;
+        o.autoReq = kAutoNone;
     }
     if (show == 0) {
         ImGui::TextUnformatted("no channels selected");
@@ -1652,12 +1935,15 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             const int    hlRow = laneHighlightRow(o, sc.visIdx, show, hlC0);
             const int px = std::max(64, (int)ImPlot::GetPlotSize().x);
             o.lastPlotPx = ImPlot::GetPlotSize().x;
+            o.viewMin = ImPlot::GetPlotLimits().X.Min; o.viewMax = ImPlot::GetPlotLimits().X.Max;   // for Auto
 
             // Build ONE heatmap cell per pixel column, mapped to the pixel-snapped axis
             // range, so cells align to the pixel grid and don't shimmer as the view
             // scrolls (the native ~0.03 s summary bins are ~2 px wide -> sub-pixel drift).
             const std::size_t maxBins = envelopeBins();
-            const float  inv      = (o.gainUv > 0.0f) ? 1.0f / o.gainUv : 0.0f;
+            // A row's color is its p2p in lane heights of its group scale. Not the channel gain:
+            // a raster hides the gains and does not name them in its row labels.
+            auto rowInv = [&](int j) { return 1.0f / laneScaleOf(o, sc.visIdx[(std::size_t)j]); };
             // The plot's actual range: the follow window or the locked range while live, and
             // wherever a pan or zoom put it while paused.
             const ImPlotRect blim  = ImPlot::GetPlotLimits();
@@ -1681,10 +1967,12 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
                     sc.pmap[k] = (bi < n0 - 1 && (tk - sc.x[bi]) > (sc.x[bi + 1] - tk)) ? bi + 1 : bi;
                 }
                 sc.raster.resize((std::size_t)show * px);                       // row-major, row 0 = top
-                for (int k = 0; k < px; ++k) sc.raster[k] = (sc.mx[sc.pmap[k]] - sc.mn[sc.pmap[k]]) * inv;
+                const float inv0 = rowInv(0);
+                for (int k = 0; k < px; ++k) sc.raster[k] = (sc.mx[sc.pmap[k]] - sc.mn[sc.pmap[k]]) * inv0;
                 for (int j = 1; j < show; ++j) {
                     summ.binValues(rspan, sc.visIdx[j], sc.mn.data(), sc.mx.data());
                     float* dst = sc.raster.data() + (std::size_t)j * px;
+                    const float inv = rowInv(j);
                     for (int k = 0; k < px; ++k) dst[k] = (sc.mx[sc.pmap[k]] - sc.mn[sc.pmap[k]]) * inv;
                 }
                 // Plasma here (vs the spectrogram's Viridis) so the two heatmaps read as
@@ -1708,7 +1996,16 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
                 streamPlotDropTarget(s);
                 ImPlot::EndPlot();
                 ImGui::SameLine();
-                ImPlot::ColormapScale("p2p", 0.0, (double)o.gainUv, ImVec2(60, -1), "%.3g");
+                // One scale on the page: the bar is in its unit. Mixed: in lane heights.
+                if (const int ug = uniformPageGroup(o, sc.visIdx, nullptr); ug >= 0) {
+                    const ScaleGroup& g = o.groups[(std::size_t)ug];
+                    const lane_scale::DisplayUnit du = lane_scale::displayUnit(g.scale, g.unit);
+                    char fmt[48];
+                    lane_scale::widgetFormat(du, "%.3g", fmt, sizeof fmt);
+                    ImPlot::ColormapScale("p2p", 0.0, (double)g.scale * du.mul, ImVec2(60, -1), fmt);
+                } else {
+                    ImPlot::ColormapScale("p2p (lane heights)", 0.0, 1.0, ImVec2(60, -1), "%.2g");
+                }
                 ImPlot::PopColormap();
             } else {
                 ImPlot::EndPlot();
@@ -1760,6 +2057,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
 
             const int    px     = std::max(64, (int)ImPlot::GetPlotSize().x);
             o.lastPlotPx = ImPlot::GetPlotSize().x;   // for next frame's edge snap
+            o.viewMin = ImPlot::GetPlotLimits().X.Min; o.viewMax = ImPlot::GetPlotLimits().X.Max;   // for Auto
             // Raw-vs-envelope decision. Use the min/max band only when drawing the raw trace
             // would be genuinely heavy: the visible point count (samples-in-view x channels)
             // exceeds a budget. Below that, raw is cheap and looks far better — the coarse
@@ -1767,9 +2065,12 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             // ribbon for noise. The visible range (not the whole history) is what's measured, so
             // zooming in also drops to raw. Live, the visible range == history.
             const double visSamples = ImPlot::GetPlotLimits().X.Size() * rate;
-            const float  inv    = (o.gainUv > 0.0f) ? 1.0f / o.gainUv : 0.0f;
             sc.laneSlot.resize(show); sc.laneGain.resize(show);
-            for (int j = 0; j < show; ++j) { sc.laneSlot[j] = j; sc.laneGain[j] = gain[sc.visIdx[j]] * inv; }
+            for (int j = 0; j < show; ++j) {
+                const int c = sc.visIdx[j];
+                sc.laneSlot[j] = j;
+                sc.laneGain[j] = gain[c] / laneScaleOf(o, c);
+            }
             LaneStyle st;
             st.laneCount = show;
             st.filtered  = filtered;
@@ -1778,36 +2079,34 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
             st.hlLane    = hlRow;
             st.gain      = sc.laneGain;
             st.color     = sc.visIdx;
-            if (o.autoGainReq) {   // a lane with no data keeps its last measurement
-                sc.ampOut.resize(show);
-                for (int j = 0; j < show; ++j) sc.ampOut[j] = amp[sc.visIdx[j]];
-                st.amp = sc.ampOut;
-            }
             drawSourceLanes(s, sc.visIdx, sc.laneSlot, st, headFreeze, sc);
-            if (o.autoGainReq) {   // apply measured amplitudes now that every visible lane has one
-                for (int j = 0; j < show; ++j) {
-                    const int c = sc.visIdx[j];
-                    amp[c]  = sc.ampOut[j];
-                    gain[c] = std::clamp(o.gainUv * 0.4f / std::max(amp[c], 1e-3f), kChanGainMin, kChanGainMax);
-                }
-                o.autoGainReq = false;
-            }
 
-            // Amplitude scale bar near the left == gainUv units (unity-gain lanes). Anchor it a
-            // fixed fraction into the actual visible width (works when locked/zoomed, not just live).
-            const ImPlotRect lim = ImPlot::GetPlotLimits();
-            const double xbar = lim.X.Min + 0.03 * lim.X.Size();
-            const ImU32  col  = ImGui::GetColorU32(ImGuiCol_Text);   // adapts to theme
-            ImDrawList*  dl   = ImPlot::GetPlotDrawList();
-            // Whole pixel columns keep the bar crisp, where the +0.5 that AddLine() had before ImGui
-            // 1.93 put it.
-            const ImVec2 barTop = ImPlot::PlotToPixels(xbar, 0.5), barBot = ImPlot::PlotToPixels(xbar, -0.5);
-            dl->AddLineV(std::round(barTop.x - 0.5f), barTop.y, barBot.y, col, 2.0f);
-            const int   c0   = sc.visIdx[0];
-            const char* unit = (c0 < (int)units.size() && !units[c0].empty())
-                                   ? units[c0].c_str() : "a.u.";
-            ImPlot::Annotation(xbar, 0.0, ImGui::ColorConvertU32ToFloat4(col), ImVec2(6, 0),
-                               false, "%.3g %s", o.gainUv, unit);
+            // Scale bar: one lane height, only when every lane on the page is drawn at the same
+            // scale; a bar that holds for some lanes only would mislead. Anchored a fixed fraction
+            // into the visible width (works when locked/zoomed, not just live).
+            const int ug = uniformPageGroup(o, sc.visIdx, &gain);
+#ifdef LSL_VIEWER_TESTS
+            ScaleProbe& probe = g_scaleProbes[s.name()];
+            probe.barShown = ug >= 0; probe.barLabel.clear(); probe.groups.clear();
+            for (const ScaleGroup& g : o.groups) probe.groups.emplace_back(g.type, g.scale);
+#endif
+            if (ug >= 0) {
+                const ImPlotRect lim = ImPlot::GetPlotLimits();
+                const double xbar = lim.X.Min + 0.03 * lim.X.Size();
+                const ImU32  col  = ImGui::GetColorU32(ImGuiCol_Text);   // adapts to theme
+                ImDrawList*  dl   = ImPlot::GetPlotDrawList();
+                // Whole pixel columns keep the bar crisp, where the +0.5 that AddLine() had before
+                // ImGui 1.93 put it.
+                const ImVec2 barTop = ImPlot::PlotToPixels(xbar, 0.5), barBot = ImPlot::PlotToPixels(xbar, -0.5);
+                dl->AddLineV(std::round(barTop.x - 0.5f), barTop.y, barBot.y, col, 2.0f);
+                const ScaleGroup& g = o.groups[(std::size_t)ug];
+                char txt[48];
+                lane_scale::format(g.scale, g.unit.empty() ? std::string_view("a.u.") : std::string_view(g.unit), txt, sizeof txt);
+#ifdef LSL_VIEWER_TESTS
+                probe.barLabel = txt;
+#endif
+                ImPlot::Annotation(xbar, 0.0, ImGui::ColorConvertU32ToFloat4(col), ImVec2(6, 0), false, "%s", txt);
+            }
             drawDropoutRed(s, sc.bands, 0.0, 0.0, headFreeze, edge);
             drawBreaks(s, sc.breaks);
             drawMarkers(sc.markers);
@@ -1832,6 +2131,7 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
 
         const int    px     = std::max(64, (int)ImPlot::GetPlotSize().x);
         o.lastPlotPx = ImPlot::GetPlotSize().x;   // for next frame's edge snap
+        o.viewMin = ImPlot::GetPlotLimits().X.Min; o.viewMax = ImPlot::GetPlotLimits().X.Max;   // for Auto
         // Same point-budget decision as the stacked branch (raw unless it'd be heavy).
         const double visSamples = ImPlot::GetPlotLimits().X.Size() * rate;
         sc.laneSlot.resize(show); sc.legend.resize(show);
@@ -1860,14 +2160,21 @@ static void drawStream(HfStreamSource& s, DisplayOpts& o, double edge, bool foll
 // the stream windows keep the connections and the display filters. The lanes are drawn by the
 // same drawSourceLanes as a stream plot's, one call per group of traces from one source.
 constexpr int kNotConnected = -1, kChannelMissing = -2, kWaiting = -3;   // CombinedPlot::srcOf
+// A lane scale of a combined plot, as a stream plot's ScaleGroup.
+struct CombinedScale {
+    std::string type, unit;
+    float scale = 0.0f, ref = 0.0f;
+    lane_scale::DisplayUnit disp;
+};
 struct CombinedPlot {
     int                   id = 0;
     char                  title[64] = "";
     std::vector<TraceRef> traces;                  // lane order, top to bottom
     DisplayOpts           view;                    // history, stacked/overlay, line width, markers
-    // Value units per lane height, per unit. It replaces the stream plot's one gainUv, because
-    // the streams in one plot can carry different units. 0: not set yet, taken from the data.
-    std::unordered_map<std::string, float> unitScale;
+    // Value units per lane height, per channel type and unit, as in a stream plot. Key: type,
+    // 0x1F, unit; a workspace from before types counted has unit-only keys, which seed new
+    // entries of their unit. Scale 0: not set yet, fitted to the first data.
+    std::unordered_map<std::string, CombinedScale> unitScale;
     EdgeState             edge;                    // right edge over the member streams (groupEdge)
     bool                  open = true, focus = true;
     // Add popup
@@ -1875,13 +2182,19 @@ struct CombinedPlot {
     std::vector<unsigned char> addSel;             // its channels ticked for "Add selected"
     ImGuiTextFilter       addStreamFilter, addChanFilter;
     int                   ctxTrace = -1;           // lane whose label was right-clicked
+    int                   barGroup = -1;           // scale group the scale bar showed last frame, or -1
+    // Auto clicked for this entry. An entry, not a group index: the click is done next frame, after
+    // the groups are resolved again, and a stream that connects in between reorders them.
+    const CombinedScale*  autoScale = nullptr;
     bool                  resolvedStacked = true;  // view.stacked when the kinds (Y axes) were set
     // Per frame, reused (no allocation once grown). srcOf: index in `sources`, or one of
     // kNotConnected / kChannelMissing / kWaiting. `units` and `members` point into the sources
     // and are valid for this frame only: a disconnected source is freed later.
-    std::vector<int>                srcOf, kind, unitOf;
+    std::vector<int>                srcOf, kind, unitOf, scaleOf;   // scaleOf: index in scaleType/Unit/Ptr
     std::vector<int>                pageSrc, ident;   // srcOf with the traces off the page cleared; slot -> trace
-    std::vector<const std::string*> units;
+    std::vector<const std::string*> units, scaleType, scaleUnit;
+    std::vector<CombinedScale*>     scalePtr;   // into unitScale (node-based: stable)
+    std::string                     keyBuf;
     std::vector<HfStreamSource*>    members;
     std::vector<TraceGroup>         groups;
     std::vector<int>                order, gChan, gColor, gSlot;
@@ -1900,30 +2213,23 @@ static const std::string& unitOfChannel(const HfStreamSource& s, int c) {
     const auto& u = s.units();
     return (c >= 0 && c < (int)u.size() && !u[(std::size_t)c].empty()) ? u[(std::size_t)c] : kAu;
 }
-// A first lane scale for a unit: the stream plot's default gain for microvolts, else 0 (set
-// from the first data, since "a.u." can mean 0..1 or 0..60000).
-static float defaultUnitScale(const std::string& u) {
-    std::string l = u;
-    for (char& ch : l) ch = (char)std::tolower((unsigned char)ch);
-    if (l == "uv" || l == "microvolt" || l == "microvolts" || l == "\xc2\xb5v" || l == "\xce\xbcv") return 150.0f;
-    return 0.0f;
-}
-// The " #2" of the second same-named stream, as on the stream window titles (0: none).
-static int dupIndexOf(const std::vector<std::unique_ptr<HfStreamSource>>& sources, int si) {
-    int d = 0;
-    for (int j = 0; j < si; ++j) if (sources[(std::size_t)j]->name() == sources[(std::size_t)si]->name()) ++d;
-    return d;
+// The channel's own type, as a stream plot groups its lane scales by (see buildScaleGroups).
+static const std::string& typeOfChannel(const HfStreamSource& s, int c) {
+    static const std::string kNone;
+    const auto& t = s.types();
+    return (c >= 0 && c < (int)t.size()) ? t[(std::size_t)c] : kNone;
 }
 
 // Binds every trace to a connected source for this frame (groupCombinedPage groups them).
 static void resolveCombined(CombinedPlot& cp, const std::vector<std::unique_ptr<HfStreamSource>>& sources) {
     const std::size_t T = cp.traces.size();
-    cp.srcOf.resize(T); cp.kind.resize(T); cp.unitOf.resize(T);
-    cp.members.clear(); cp.units.clear();
+    cp.srcOf.resize(T); cp.kind.resize(T); cp.unitOf.resize(T); cp.scaleOf.resize(T);
+    cp.members.clear(); cp.units.clear(); cp.scaleType.clear(); cp.scaleUnit.clear();
     cp.resolvedStacked = cp.view.stacked;
     for (std::size_t i = 0; i < T; ++i) {
         TraceRef& t = cp.traces[i];
         cp.unitOf[i] = -1;
+        cp.scaleOf[i] = -1;
         int si = kNotConnected;
         for (std::size_t j = 0; j < sources.size(); ++j)
             if (keyMatches(*sources[j], t.streamKey)) { si = (int)j; break; }
@@ -1942,6 +2248,11 @@ static void resolveCombined(CombinedPlot& cp, const std::vector<std::unique_ptr<
                 while (ui < cp.units.size() && *cp.units[ui] != u) ++ui;
                 if (ui == cp.units.size()) cp.units.push_back(&u);
                 cp.unitOf[i] = (int)ui;
+                const std::string& ty = typeOfChannel(s, c);
+                std::size_t gi = 0;
+                while (gi < cp.scaleType.size() && (*cp.scaleType[gi] != ty || *cp.scaleUnit[gi] != u)) ++gi;
+                if (gi == cp.scaleType.size()) { cp.scaleType.push_back(&ty); cp.scaleUnit.push_back(&u); }
+                cp.scaleOf[i] = (int)gi;
                 if (std::find(cp.members.begin(), cp.members.end(), &s) == cp.members.end()) cp.members.push_back(&s);
             }
         }
@@ -1971,7 +2282,7 @@ static void traceLabel(const CombinedPlot& cp, const std::vector<std::unique_ptr
         if (w >= 0 && (std::size_t)w < n) w += std::snprintf(buf + w, n - (std::size_t)w, fmt, a...);
     };
     if (si >= 0) {
-        if (const int d = dupIndexOf(sources, si)) app(" #%d", d + 1);
+        if (const int d = dupIndexOf(sources, *sources[(std::size_t)si])) app(" #%d", d + 1);
     }
     if (!t.filtered) app("%s", ", raw");
     if (si == kNotConnected)        app("%s", ", not connected");
@@ -2029,9 +2340,8 @@ static void gatherCombined(CombinedPlot& cp, const std::vector<std::unique_ptr<H
             cp.gGain[k]   = 0.8f / std::max(t.fitHi - t.fitLo, 1e-12f);
             cp.gCenter[k] = 0.5f * (t.fitHi + t.fitLo);
         } else {
-            const auto  it = cp.unitScale.find(*cp.units[(std::size_t)cp.unitOf[(std::size_t)i]]);
-            float scale = it != cp.unitScale.end() ? it->second : 0.0f;
-            if (scale <= 0.0f) scale = t.fitValid ? 1.25f * (t.fitHi - t.fitLo) : 1.0f;
+            float scale = cp.scalePtr[(std::size_t)cp.scaleOf[(std::size_t)i]]->scale;
+            if (scale <= 0.0f) scale = 1.0f;   // until the first fit
             cp.gGain[k]   = s.chanGain()[(std::size_t)t.channel] / std::max(scale, 1e-12f);
             cp.gCenter[k] = 0.0f;
         }
@@ -2039,7 +2349,7 @@ static void gatherCombined(CombinedPlot& cp, const std::vector<std::unique_ptr<H
 }
 
 // After drawing: keep each trace's visible range for auto-fit with hysteresis (grow at once,
-// shrink only below half, so the lane doesn't pump), and give a new unit its first scale.
+// shrink only below half, so the lane doesn't pump).
 static void updateFits(CombinedPlot& cp) {
     for (std::size_t k = 0; k < cp.order.size(); ++k) {
         TraceRef&   t  = cp.traces[(std::size_t)cp.order[k]];
@@ -2050,22 +2360,67 @@ static void updateFits(CombinedPlot& cp) {
             t.fitLo = lo - 0.05f * span; t.fitHi = hi + 0.05f * span; t.fitValid = true;
         }
     }
-    for (std::size_t k = 0; k < cp.order.size(); ++k) {
-        const int i  = cp.order[k];
-        const int ui = cp.unitOf[(std::size_t)i];
-        auto it = cp.unitScale.find(*cp.units[(std::size_t)ui]);
-        const TraceRef& t = cp.traces[(std::size_t)i];
-        if (it != cp.unitScale.end() && it->second <= 0.0f && t.fitValid) it->second = 1.25f * (t.fitHi - t.fitLo);
+}
+
+// The entry of each scale group resolved this frame, made at its default when new. A unit-only
+// entry from an old workspace seeds it, as the one scale its unit had there, except 150 uV: the
+// old plot saved that default for every microvolt plot, so it is not a choice to keep (EOG and
+// EMG would get the EEG scale). Unit-only entries are kept and saved again: a type of that unit
+// whose stream has not connected since the load still needs its seed.
+static void seedCombinedScales(CombinedPlot& cp) {
+    cp.scalePtr.resize(cp.scaleType.size());
+    for (std::size_t g = 0; g < cp.scaleType.size(); ++g) {
+        const std::string& type = *cp.scaleType[g];
+        const std::string& unit = *cp.scaleUnit[g];
+        cp.keyBuf.assign(type);   // assigned in place: no allocation once grown
+        cp.keyBuf += '\x1f';
+        cp.keyBuf += unit;
+        auto it = cp.unitScale.find(cp.keyBuf);
+        if (it == cp.unitScale.end()) {
+            CombinedScale n;
+            if (const auto old = cp.unitScale.find(unit); old != cp.unitScale.end() &&
+                !(lane_scale::parseUnit(unit).factor == 1e-6 && std::fabs(old->second.scale - 150.0f) < 1e-3f))
+                n.scale = old->second.scale;
+            it = cp.unitScale.emplace(cp.keyBuf, std::move(n)).first;
+        }
+        CombinedScale& e = it->second;
+        if (e.ref <= 0.0f) {   // new, or loaded from a workspace
+            e.type = type; e.unit = unit;
+            const float def = (float)lane_scale::defaultScale(type, unit);
+            if (e.scale <= 0.0f) e.scale = def;
+            e.ref = e.scale;
+        }
+        cp.scalePtr[g] = &e;
     }
 }
 
-// Scale that fits the traces of unit `ui` (the "Fit" button): the widest of their ranges.
-static float fitUnitScale(const CombinedPlot& cp, int ui) {
-    float w = 0.0f;
-    const std::size_t n = std::min(cp.traces.size(), cp.unitOf.size());   // traces added this frame are not resolved yet
-    for (std::size_t i = 0; i < n; ++i)
-        if (cp.unitOf[i] == ui && cp.traces[i].fitValid) w = std::max(w, 1.25f * (cp.traces[i].fitHi - cp.traces[i].fitLo));
-    return w;
+// Fits scale group g to its traces on all pages, as a stream plot's Auto does (fitScaleGroup):
+// over the plot's x range, or for `first` (a group with no default) the newest 2 s once a
+// source has 4 s. Traces on their own fit do not count: they do not use the scale.
+static bool fitCombinedScale(CombinedPlot& cp, const std::vector<std::unique_ptr<HfStreamSource>>& sources, int g,
+                             double seconds, bool first, bool paused, PlotScratch& sc) {
+    const double tMin = first ? 0.0 : cp.view.viewMin, tMax = first ? 0.0 : cp.view.viewMax;
+    sc.ampOut.clear();
+    const std::size_t n = std::min(cp.traces.size(), cp.scaleOf.size());   // traces added this frame are not resolved yet
+    for (std::size_t i = 0; i < n; ++i) {
+        const TraceRef& t = cp.traces[i];
+        if (cp.scaleOf[i] != g || cp.srcOf[i] < 0 || t.autoFit) continue;
+        HfStreamSource& s = *sources[(std::size_t)cp.srcOf[i]];
+        const double rate = s.srate();
+        if (rate <= 0.0 || (first && (double)s.head() / rate < 4.0)) continue;
+        MinMaxSummary& summ = t.filtered ? s.summaryHp() : s.summary();
+        const std::uint64_t hf = (paused && s.frozen()) ? s.snapHead() : 0;
+        const MinMaxSummary::Span sp = fitSpan(s, summ, tMin, tMax, seconds, hf);
+        if (sp.n < 2) continue;
+        sc.mn.resize((std::size_t)sp.n); sc.mx.resize((std::size_t)sp.n);
+        summ.binValues(sp, t.channel, sc.mn.data(), sc.mx.data());
+        sc.ampOut.push_back(lane_scale::laneAmplitude(sc.mn.data(), sc.mx.data(), sp.n, sc.ampScratch));
+    }
+    const float v = lane_scale::groupScale(sc.ampOut);
+    if (v <= 0.0f) return false;
+    CombinedScale& e = *cp.scalePtr[(std::size_t)g];
+    e.scale = e.ref = v;   // the control's range centers on the result
+    return true;
 }
 
 // Adds channel `c` of `s` as a filtered trace at lane `at` (-1: last), unless the plot has it.
@@ -2112,7 +2467,7 @@ static void combinedAddPopup(CombinedPlot& cp, std::vector<std::unique_ptr<HfStr
     }
     char nm[160];
     auto display = [&](int j) {
-        const int d = dupIndexOf(sources, j);
+        const int d = dupIndexOf(sources, *sources[(std::size_t)j]);
         if (d) std::snprintf(nm, sizeof nm, "%s #%d", sources[(std::size_t)j]->name().c_str(), d + 1);
         else   std::snprintf(nm, sizeof nm, "%s", sources[(std::size_t)j]->name().c_str());
         return nm;
@@ -2178,9 +2533,21 @@ static void drawCombined(CombinedPlot& cp, std::vector<std::unique_ptr<HfStreamS
         std::snprintf(buf + std::strlen(buf), sizeof buf - std::strlen(buf), "##%d", i);
         cp.legend[(std::size_t)i] = buf;
     }
-    for (int u = 0; u < (int)cp.units.size(); ++u)
-        if (cp.unitScale.find(*cp.units[(std::size_t)u]) == cp.unitScale.end())
-            cp.unitScale.emplace(*cp.units[(std::size_t)u], defaultUnitScale(*cp.units[(std::size_t)u]));
+    seedCombinedScales(cp);
+    {
+        const double hist = lock.on ? (double)*lock.history : (double)o.history;
+        const double now  = ImGui::GetTime();
+        bool missed = false;   // a group with no range yet tries again each second, not each frame
+        for (int g = 0; g < (int)cp.scalePtr.size(); ++g) {
+            if (o.autoReq == kAutoAll || cp.scalePtr[(std::size_t)g] == cp.autoScale)
+                fitCombinedScale(cp, sources, g, hist, false, paused, sc);
+            else if (cp.scalePtr[(std::size_t)g]->scale <= 0.0f && now >= o.nextFirstFit)
+                missed |= !fitCombinedScale(cp, sources, g, 2.0, true, paused, sc);
+        }
+        if (missed) o.nextFirstFit = now + 1.0;
+        o.autoReq = kAutoNone;
+        cp.autoScale = nullptr;
+    }
 
     // ---- left column: config ----------------------------------------------------------------
     if (!o.cfgShown) {
@@ -2260,27 +2627,20 @@ static void drawCombined(CombinedPlot& cp, std::vector<std::unique_ptr<HfStreamS
         }
         if (ImGui::CollapsingHeader("Display")) {
             ImGui::SetNextItemWidth(uiScaled(110));
-            ImGui::SliderFloat("History (s)", lock.on ? lock.history : &o.history, 1.0f, 60.0f, "%.0f");
+            typedSlider("History (s)", lock.on ? lock.history : &o.history, 1.0f, 60.0f, "%.0f");
             if (lock.on && ImGui::IsItemHovered()) ImGui::SetTooltip("shared while \"Lock time axes\" is on");
             if (ImGui::Checkbox("Stacked lanes", &o.stacked)) o.overlayYFit = true;
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: overlay, with one Y axis per unit.");
             ImGui::SetNextItemWidth(uiScaled(110));
-            ImGui::SliderFloat("Line width", &o.lineWidth, 0.5f, 4.0f, "%.1f");
+            typedSlider("Line width", &o.lineWidth, 0.5f, 4.0f, "%.1f");
             ImGui::BeginDisabled(!o.stacked);   // overlay: each unit's axis scales itself
-            for (int u = 0; u < (int)cp.units.size(); ++u) {
-                const std::string& un = *cp.units[(std::size_t)u];
-                auto it = cp.unitScale.find(un);
-                if (it == cp.unitScale.end()) continue;
-                ImGui::PushID(u);
-                ImGui::SetNextItemWidth(uiScaled(110));
-                float& v = it->second;
-                ImGui::DragFloat(un.c_str(), &v, std::max(v * 0.01f, 1e-6f), 1e-6f, 1e9f, "%.3g",
-                                 ImGuiSliderFlags_Logarithmic);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s per lane height", un.c_str());
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Fit")) { const float f = fitUnitScale(cp, u); if (f > 0.0f) v = f; }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit the widest %s trace to one lane", un.c_str());
-                ImGui::PopID();
+            if (cp.scalePtr.size() > 1) {
+                if (ImGui::SmallButton("Auto all")) o.autoReq = kAutoAll;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit the scale of each channel type to its traces, on all pages.");
+            }
+            for (int g = 0; g < (int)cp.scalePtr.size(); ++g) {
+                CombinedScale& e = *cp.scalePtr[(std::size_t)g];
+                if (scaleRowUi(g, e.type, e.unit, e.scale, e.ref, e.disp)) cp.autoScale = &e;
             }
             ImGui::EndDisabled();
         }
@@ -2373,6 +2733,7 @@ static void drawCombined(CombinedPlot& cp, std::vector<std::unique_ptr<HfStreamS
 
             const int px = std::max(64, (int)ImPlot::GetPlotSize().x);
             o.lastPlotPx = ImPlot::GetPlotSize().x;
+            o.viewMin = ImPlot::GetPlotLimits().X.Min; o.viewMax = ImPlot::GetPlotLimits().X.Max;   // for Auto
             pickEnvelopes(cp, sources, ImPlot::GetPlotLimits().X.Size(), px);
             gatherCombined(cp, sources, pb);
             for (std::size_t g = 0; g < cp.groups.size(); ++g) {
@@ -2399,6 +2760,36 @@ static void drawCombined(CombinedPlot& cp, std::vector<std::unique_ptr<HfStreamS
                                 std::span<const int>(cp.gSlot).subspan(f, n), st, hf, sc);
             }
             updateFits(cp);
+
+            // Scale bar, as on a stream plot: only when every lane on the page has the same scale
+            // (one type and unit, no own fit, no channel gain).
+            cp.barGroup = -1;
+            if (o.stacked && show > 0) {
+                int ug = -1;
+                for (int j = 0; j < show; ++j) {
+                    const std::size_t i  = (std::size_t)(pb + j);
+                    const int         si = cp.srcOf[i];
+                    const TraceRef&   t  = cp.traces[i];
+                    if (si < 0 || t.autoFit || (ug >= 0 && cp.scaleOf[i] != ug) ||
+                        std::fabs(sources[(std::size_t)si]->chanGain()[(std::size_t)t.channel] - 1.0f) > 0.005f) {
+                        ug = -1;
+                        break;
+                    }
+                    ug = cp.scaleOf[i];
+                }
+                if (ug >= 0 && cp.scalePtr[(std::size_t)ug]->scale > 0.0f) {
+                    const CombinedScale& e = *cp.scalePtr[(std::size_t)ug];
+                    cp.barGroup = ug;
+                    const ImPlotRect bl   = ImPlot::GetPlotLimits();
+                    const double     xbar = bl.X.Min + 0.03 * bl.X.Size();
+                    const ImU32      col  = ImGui::GetColorU32(ImGuiCol_Text);
+                    const ImVec2 barTop = ImPlot::PlotToPixels(xbar, 0.5), barBot = ImPlot::PlotToPixels(xbar, -0.5);
+                    ImPlot::GetPlotDrawList()->AddLineV(std::round(barTop.x - 0.5f), barTop.y, barBot.y, col, 2.0f);
+                    char txt[48];
+                    lane_scale::format(e.scale, e.unit, txt, sizeof txt);
+                    ImPlot::Annotation(xbar, 0.0, ImGui::ColorConvertU32ToFloat4(col), ImVec2(6, 0), false, "%s", txt);
+                }
+            }
 
             // Dropouts and replay breaks belong to one stream: over its lanes when stacked, as a
             // strip along the bottom in the stream's color in overlay.
@@ -3099,12 +3490,27 @@ void lslViewerErpProbe(int& id, std::string& stream, std::string& trigger, std::
 // `edges`: per lane, the display times at which its trace (a 0/1 square wave in the alignment
 // test) rises within the last 5 s: the time axis the lane is drawn on, from the samples.
 struct CombinedProbe { int id = 0, groups = 0; std::vector<std::string> ticks; std::vector<int> state;
-                       std::vector<std::vector<double>> edges; };
+                       std::vector<std::vector<double>> edges;
+                       bool barShown = false; std::string barLabel; std::vector<std::pair<std::string, float>> scales; };
 static CombinedProbe g_combinedProbe;
 void lslViewerCombinedProbe(int& id, std::vector<std::string>& ticks, std::vector<int>& state, int& groups) {
     id = g_combinedProbe.id; ticks = g_combinedProbe.ticks; state = g_combinedProbe.state; groups = g_combinedProbe.groups;
 }
 void lslViewerCombinedEdges(std::vector<std::vector<double>>& edges) { edges = g_combinedProbe.edges; }
+std::vector<float> lslViewerSeedCombinedScales(const std::vector<std::pair<std::string, float>>& stored,
+                                               const std::vector<std::pair<std::string, std::string>>& groups) {
+    CombinedPlot cp;
+    for (const auto& [k, v] : stored) cp.unitScale[k].scale = v;
+    for (const auto& [t, u] : groups) { cp.scaleType.push_back(&t); cp.scaleUnit.push_back(&u); }
+    seedCombinedScales(cp);
+    std::vector<float> out;
+    for (const CombinedScale* e : cp.scalePtr) out.push_back(e->scale);
+    return out;
+}
+// The newest combined plot's scale bar (shown, its text) and the (type, scale) of each scale group.
+void lslViewerCombinedScales(bool& barShown, std::string& barLabel, std::vector<std::pair<std::string, float>>& scales) {
+    barShown = g_combinedProbe.barShown; barLabel = g_combinedProbe.barLabel; scales = g_combinedProbe.scales;
+}
 // Rising edges of channel `c` of `s` in its last 5 s, on the same x axis drawSourceLanes uses
 // for the raw trace: t0 + index * dt, then applyGaps (dropouts and the drift map).
 static void probeRisingEdges(HfStreamSource& s, int c, bool filtered, std::vector<double>& out) {
@@ -3579,7 +3985,7 @@ int main(int argc, char** argv) {
         for (auto& cp : combined) {
             CombinedRecord r;
             r.id = cp->id; r.title = cp->title; r.view = serializeOpts(cp->view);
-            for (const auto& [u, v] : cp->unitScale) r.unitScale.emplace_back(u, v);
+            for (const auto& [u, v] : cp->unitScale) if (v.scale > 0.0f) r.unitScale.emplace_back(u, v.scale);
             std::sort(r.unitScale.begin(), r.unitScale.end());
             r.traces = cp->traces;
             for (const TraceRef& t : cp->traces) require(t.streamKey, t.streamName);
@@ -3625,7 +4031,7 @@ int main(int argc, char** argv) {
                 cp->id = std::max(1, r.id);
                 std::snprintf(cp->title, sizeof cp->title, "%s", r.title.c_str());
                 cp->view = parseOpts(r.view);
-                for (auto& [u, v] : r.unitScale) cp->unitScale[u] = v;
+                for (auto& [u, v] : r.unitScale) cp->unitScale[u].scale = v;
                 cp->traces = std::move(r.traces);   // bound to their streams as these connect
                 cp->focus = false;
                 nextCombinedId = std::max(nextCombinedId, cp->id + 1);
@@ -4000,7 +4406,7 @@ int main(int argc, char** argv) {
                 addReplayResolved();
             }
             // Connect / disconnect a stream — ONE implementation, shared by autoconnect,
-            // the row-click handler, the window-close (X), and the remote `select` command.
+            // the rail clicks and menus, the plot tab's menu, and the remote `select` command.
             auto connected = [&](const FoundInfo& fi) {
                 for (auto& s : sources)       if (sameStream(*s, fi)) return true;
                 for (auto& m : markerSources) if (sameStream(*m, fi)) return true;
@@ -4280,6 +4686,8 @@ int main(int argc, char** argv) {
                     }
             }
             g_streamProbes.clear();
+            g_testSources.clear();
+            for (auto& s : sources) g_testSources.push_back(s.get());
             for (auto& s : sources) {
                 StreamProbe sp;
                 sp.name = s->name(); sp.anchored = s->anchored(); sp.dropouts = s->dropouts();
@@ -4690,7 +5098,7 @@ int main(int argc, char** argv) {
                     }
                     if (clicked) {
                         if (!csrc) { if (!recorder.active()) connectStream(fi); }  // connect (locked while recording)
-                        else       ImGui::SetWindowFocus(fi.name.c_str());         // focus its plot (always allowed)
+                        else       ImGui::SetWindowFocus(plotWindowId(sources, *csrc).c_str());  // focus its plot (always allowed)
                     }
                     // Right-click a connected data stream: disconnect. Additionally, a stream the user
                     // wants as event/marker overlays can be flipped — offered for irregular streams
@@ -5126,7 +5534,6 @@ int main(int argc, char** argv) {
                 }
             }
             const AxisLock axisLock{ lockTimeAxes, &lockXMin, &lockXMax, &lockHistory };
-            std::unordered_map<std::string, int> nameSeen;  // disambiguate same-named streams
             for (auto& s : sources) {
                 DisplayOpts& o = dispOpts[s.get()];   // per-stream settings (default on first use)
                 // Consume a pending workspace restore for this stream (by source_id), once.
@@ -5197,14 +5604,11 @@ int main(int argc, char** argv) {
                     ImGui::SetNextWindowDockID(dockCenter, dockCond);  // time-series tab
                 }
                 ImGui::SetNextWindowSize(ImVec2(uiScaled(680), uiScaled(420)), ImGuiCond_FirstUseEver);
-                bool open = true;                       // window X disconnects the stream
                 // Unique, STABLE window id even if two streams share a name (else ImGui
                 // ID conflict + merged windows). The visible title carries a transient
                 // "no data" marker while stalled — via "Display###id" so the changing
                 // text doesn't alter the window id (which would reset pos/size/dock).
-                const int dup = nameSeen[s->name()]++;
-                const std::string id = dup ? s->name() + " #" + std::to_string(dup + 1)
-                                           : s->name();
+                const std::string id = plotWindowId(sources, *s);
                 std::string title = id;
                 if (s->anchored()) {
                     const double st = s->staleSeconds();
@@ -5218,11 +5622,17 @@ int main(int argc, char** argv) {
                     }
                 }
                 title += "###" + id;
-                // While recording, hide the close (X): closing the window disconnects the stream, and
-                // the connected set is locked for the duration of the recording.
+                // No close (X): the plot is the connection, and a stray click or a middle click on the
+                // tab would drop the stream's history and the analysis plots that read it. Disconnect
+                // is in the tab's (or title bar's) right-click menu, as on the rail.
                 pushPanelAccent(PanelKind::signal);
-                ImGui::Begin(title.c_str(), recorder.active() ? nullptr : &open);
+                ImGui::Begin(title.c_str());
                 popPanelAccent();
+                if (ImGui::BeginPopupContextItem("##plotctx")) {
+                    if (recorder.active()) ImGui::TextDisabled("Stop the recording to disconnect");
+                    else if (ImGui::MenuItem("Disconnect")) toRemove = s.get();
+                    ImGui::EndPopup();
+                }
                 drawFloatingPanelAccent(PanelKind::signal);
                 if (dockSeen == 0 && ImGui::IsWindowDocked()) dockSeen = ImGui::GetWindowDockID();
                 // Connect-frame dock check: a brand-new window was docked by FirstUseEver above;
@@ -5233,12 +5643,11 @@ int main(int argc, char** argv) {
                 drawStream(*s, o, edge, /*followX=*/(!paused || justPaused), headFreeze,
                            axisLock, markerViews, scratch);
                 ImGui::End();
-                if (!open) toRemove = s.get();
                 ++winIdx;
             }
             streamDockNode = dockSeen;
             pausedPrev = paused;
-            if (toRemove) {   // closing the window (X) = disconnect (deferred worker reap)
+            if (toRemove) {   // tab menu Disconnect (deferred worker reap)
                 spdlog::debug("disconnect '{}' (deferred reap)", toRemove->name());
                 disconnectKey(streamKeyOf(*toRemove));
             }
@@ -5288,6 +5697,14 @@ int main(int argc, char** argv) {
                 g_combinedProbe.ticks = cp.tick;
                 g_combinedProbe.state.assign(cp.srcOf.begin(), cp.srcOf.begin() + std::min(cp.srcOf.size(), cp.tick.size()));
                 g_combinedProbe.groups = (int)cp.groups.size();
+                for (const CombinedScale* e : cp.scalePtr) g_combinedProbe.scales.emplace_back(e->type, e->scale);
+                if (cp.barGroup >= 0 && cp.barGroup < (int)cp.scalePtr.size()) {
+                    const CombinedScale& e = *cp.scalePtr[(std::size_t)cp.barGroup];
+                    char txt[48];
+                    lane_scale::format(e.scale, e.unit, txt, sizeof txt);
+                    g_combinedProbe.barShown = true;
+                    g_combinedProbe.barLabel = txt;
+                }
                 g_combinedProbe.edges.resize(g_combinedProbe.state.size());
                 // tick and srcOf are resolved before drawCombined applies the frame's edits, so on
                 // the frame that removes a trace they are longer than `traces`. Skip the edges for
@@ -5570,7 +5987,7 @@ int main(int argc, char** argv) {
                            : (spectro.nfft == 512) ? 2 : 3;
                     if (ImGui::Combo("NFFT", &ni, nf, 4)) { spectro.nfft = 1 << (7 + ni); reset = true; }
                     ImGui::SetNextItemWidth(uiScaled(110));
-                    ImGui::SliderFloat("span (s)", &spectro.spanSec, 2.0f, 60.0f, "%.0f");
+                    typedSlider("span (s)", &spectro.spanSec, 2.0f, 60.0f, "%.0f");
                     ImGui::SetNextItemWidth(uiScaled(140));
                     ImGui::DragFloatRange2("dB", &spectro.dbMin, &spectro.dbMax, 1.0f,
                                            -160.0f, 80.0f, "%.0f");
@@ -5583,7 +6000,7 @@ int main(int argc, char** argv) {
                         spectro.yDirty = true;
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("frequency range shown — zoom the Y axis to the band of interest");
-                    ImGui::SameLine();
+                    // Own line: beside the 140 px range it was cut off at the strip's edge.
                     // Fit Hz: snap the Y range to the highest frequency carrying energy across the
                     // stored columns (same idea as the spectrum's Fit Hz; rows are Nyquist..DC).
                     if (ImGui::SmallButton("Fit Hz") && spectro.freqBins > 1 && spectro.filled > 0) {
@@ -5790,9 +6207,11 @@ int main(int argc, char** argv) {
                     // ---- left config strip; the plot fills the right (matches the time
                     // series / spectrum / spectrogram windows) ----
                     ImGui::BeginChild("cfg", ImVec2(uiScaled(230), 0), ImGuiChildFlags_Borders);
-                    // data stream
-                    ImGui::SetNextItemWidth(uiScaled(140));
-                    if (ImGui::BeginCombo("stream", src->name().c_str())) {
+                    // The pickers take the strip's full width, each under its label: at 140 px
+                    // beside the label, a long stream or channel name was cut short.
+                    ImGui::TextUnformatted("stream");
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ImGui::BeginCombo("##stream", src->name().c_str())) {
                         drawFilter(erp.streamFilter, "##sf", -1.0f);
                         for (int i = 0; i < (int)sources.size(); ++i) {
                             if (!erp.streamFilter.PassFilter(sources[i]->name().c_str())) continue;
@@ -5802,14 +6221,16 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndCombo();
                     }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Data stream: %s", src->name().c_str());
                     src = sources[erp.streamIdx].get();
                     if (erp.channel >= src->channels()) { erp.channel = 0; reset = true; }
                     const auto& labels = src->labels();
                     // single-channel picker (disabled when averaging all channels)
                     ImGui::BeginDisabled(erp.allCh);
-                    ImGui::SetNextItemWidth(uiScaled(140));
+                    ImGui::TextUnformatted("channel");
+                    ImGui::SetNextItemWidth(-FLT_MIN);
                     const char* chn = (erp.channel < (int)labels.size()) ? labels[erp.channel].c_str() : "ch";
-                    if (ImGui::BeginCombo("channel", chn)) {
+                    if (ImGui::BeginCombo("##channel", chn)) {
                         drawFilter(erp.chanFilter, "##chf", -1.0f);
                         for (int c = 0; c < src->channels(); ++c) {
                             if (!erp.chanFilter.PassFilter(labels[c].c_str())) continue;
@@ -5819,15 +6240,17 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndCombo();
                     }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Channel: %s", chn);
                     ImGui::EndDisabled();
                     if (ImGui::Checkbox("all channels", &erp.allCh)) reset = true;  // average every channel
                     if (erp.allCh) {
                         ImGui::SetNextItemWidth(uiScaled(140));
-                        if (ImGui::SliderInt("max ch", &erp.maxCh, 1, std::max(1, src->channels()))) reset = true;
+                        if (typedSlider("max ch", &erp.maxCh, 1, std::max(1, src->channels()), "%d")) reset = true;
                     }
                     // trigger marker stream
-                    ImGui::SetNextItemWidth(uiScaled(140));
-                    if (ImGui::BeginCombo("trigger", mk->name().c_str())) {
+                    ImGui::TextUnformatted("trigger");
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ImGui::BeginCombo("##trigger", mk->name().c_str())) {
                         drawFilter(erp.markerFilter, "##mf", -1.0f);
                         for (int i = 0; i < (int)markerSources.size(); ++i) {
                             if (!erp.markerFilter.PassFilter(markerSources[i]->name().c_str())) continue;
@@ -5837,6 +6260,7 @@ int main(int argc, char** argv) {
                         }
                         ImGui::EndCombo();
                     }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Trigger stream: %s", mk->name().c_str());
                     mk = markerSources[erp.markerIdx].get();
                     // Exact-match list of trigger labels, '|'-separated (see erpLabelMatches).
                     ImGui::SetNextItemWidth(uiScaled(140));
@@ -5849,9 +6273,9 @@ int main(int argc, char** argv) {
                                           "start_a | start_b. A label may contain a bare '|'. Blank = every event.");
 
                     ImGui::SetNextItemWidth(uiScaled(140));
-                    if (ImGui::SliderFloat("pre (ms)", &erp.preMs, 10.0f, 1000.0f, "%.0f")) reset = true;
+                    if (typedSlider("pre (ms)", &erp.preMs, 10.0f, 1000.0f, "%.0f")) reset = true;
                     ImGui::SetNextItemWidth(uiScaled(140));
-                    if (ImGui::SliderFloat("post (ms)", &erp.postMs, 50.0f, 2000.0f, "%.0f")) reset = true;
+                    if (typedSlider("post (ms)", &erp.postMs, 50.0f, 2000.0f, "%.0f")) reset = true;
                     if (ImGui::Checkbox("baseline", &erp.baseline)) reset = true;
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Clear")) erpClear(erp);
@@ -5860,8 +6284,7 @@ int main(int argc, char** argv) {
                         ImGui::SetTooltip("render the averaged ERP as a channels x time heatmap (color = µV),\none row per channel — the trigger-aligned twin of the time-series raster");
                     ImGui::SameLine();
                     ImGui::TextDisabled("%d epoch%s", erp.count, erp.count == 1 ? "" : "s");
-                    if (erp.rejected > 0) {
-                        ImGui::SameLine();
+                    if (erp.rejected > 0) {   // own line: beside the epoch count it ran out of the strip
                         ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.20f, 1.0f), "(%d left out)", erp.rejected);
                         if (ImGui::IsItemHovered())
                             ImGui::SetTooltip("Epochs that span a dropout (or a replay seek) are not averaged:\n"

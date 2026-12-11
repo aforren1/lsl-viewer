@@ -8,7 +8,7 @@ The **Streams** rail on the left lists the streams that LSL finds on the network
 
 - To connect a stream, click its row. A data stream opens a plot tab. A marker stream has no plot of its own: its events show on the plots of the data streams.
 - To bring the plot of a connected data stream to the front, click its row. For a connected marker stream, the click opens the **Marker events** log.
-- To disconnect a stream, right-click its row and select **Disconnect**.
+- To disconnect a stream, right-click its row and select **Disconnect**. For a data stream, you can also right-click the tab of its plot and select **Disconnect**. A stream plot has no close button, because a plot closes only when its stream disconnects.
 
 A connected stream has a mark before its name:
 
@@ -36,7 +36,7 @@ Each plot has a control strip on its left side. To give the plot the full width,
 
 ![A stream plot with the Display and Channels sections open](images/stream-plot.png)
 
-**Reset view** puts the time window, the gains, and the spacing back to the defaults. It does not change the filters or the selected channels.
+**Reset view** puts the time window, the lane scales, the channel gains, and the spacing back to the defaults. It does not change the filters or the selected channels.
 
 ### Select the display mode
 
@@ -47,8 +47,8 @@ Open **Display** in the control strip.
 | **History (s)** | The length of the time window, from 1 s to 60 s. |
 | **Stacked montage** | On: each channel has its own lane with its name. Off: all channels share one Y axis (overlay). |
 | **Raster** | Draws the stacked montage as one heatmap, where the color shows the amplitude. Use it for 32 channels or more, where line traces become too thin to read. |
-| **Gain/lane** | The amplitude that one lane height shows, in the unit of the stream. Stacked montage only. |
-| **Spacing** | The vertical distance between the channels. Overlay only. |
+| Scale rows, for example **EEG** | The value that one lane height shows, one row for each channel type and unit. Stacked montage only. Refer to [Set the lane scale](#set-the-lane-scale). |
+| **Spacing** | The vertical distance between the channels, in the unit of the stream. Overlay only. |
 | **Line width** | The width of the traces. |
 
 This image shows a stacked montage beside a raster of 128 channels:
@@ -81,12 +81,39 @@ To change the page size, change **per page** in the **Channels** section. To sho
 
 Hover over a channel name in the stacked montage or the raster. The viewer highlights its lane. Click the name to keep the highlight. To remove the highlight, click the name again, or right-click a channel name.
 
+### Set the lane scale
+
+In a stacked montage, all channels of one type and unit have the same scale. Thus you can compare their amplitudes. The **Display** section shows one scale row for each type, for example **EEG** and **EOG**. The number is the value of one lane height, for example `150 µV`.
+
+- To change a scale, drag the number, or double-click it and type a value.
+- **Auto** fits the scale to the enabled channels of that type, on all pages. It uses the time range that the plot shows, also when you pause the plot and move it to earlier data. A channel with a very large or a very small signal does not change the result. **Auto** measures the signal from zero, not from its mean. Thus a channel with a DC offset, for example with **High-pass** off, gets a larger scale.
+- **Auto all** fits the scale of each type. It shows when the stream has more than one type.
+
+A new plot starts each type at a default scale:
+
+| Unit of the channel | Type of the channel | Default scale |
+|---|---|---|
+| Volts, with a prefix or not | EEG | 150 µV |
+| | EOG, HEOG, VEOG | 1 mV |
+| | ECG, EKG | 5 mV |
+| | EMG | 10 mV |
+| | SEEG, ECoG, iEEG, DBS, LFP | 1 mV |
+| Microvolts | No type | 150 µV |
+| Tesla, with a prefix or not | Any type, for example MEG or OPM | 10 pT |
+| Tesla per meter | Any type | 200 pT/m |
+
+A channel that the table does not include starts at a scale that fits its data. The viewer sets this scale 4 s after the stream connects.
+
+The viewer reads the `unit` and the `type` of each channel from the stream metadata. It recognizes units such as `microvolts`, `uV`, `µV`, `mV`, `V`, `fT`, `pT`, `nT`, `T`, `T/m`, and `fT/cm`. A channel without a type does not get the type of the stream, and its scale row shows **(no type)**. Thus an untyped trigger channel in volts in an EEG stream fits its own data.
+
+The scale bar at the left side of the plot shows the value of one lane height. It shows only when all lanes on the page have the same scale, which means one type, one unit, and a channel gain of 1. In a raster, the color bar shows the same value. A raster does not use the channel gains. On a page with different scales, there is no scale bar, and the color bar of a raster shows the amplitude in lane heights.
+
 ### Set the gain of one channel
 
-**Channel gains** shows when the plot is a stacked montage and **Raster** is off. Each visible channel has a gain that multiplies its trace.
+**Channel gains** shows when the plot is a stacked montage and **Raster** is off. Each visible channel has a gain that multiplies its trace. The gain applies on top of the scale of the channel type. When a gain is not 1, the lane name shows it, for example `Fp1 (2x)`.
 
-- **Auto** sets each gain from the measured amplitude of the channel. Use it when the channels have very different amplitudes.
-- **Reset** sets the gains back to 1.
+- To change a gain, drag it, or double-click it and type a value.
+- **Reset** sets the gains of the channels on the page back to 1.
 
 ## Apply filters
 
@@ -134,7 +161,9 @@ As in a stream plot, the lanes show in pages of 16. Use **Paginate** and **per p
 
 In the **Display** section, **Stacked lanes** gives each trace its own lane. When it is off, the traces overlay each other, with one Y axis for each unit.
 
-The stream plot keeps the connection and the filters. If you close the stream plot, the lane stays in the combined plot, and it shows data again when the stream connects again.
+The **Display** section also has one scale row for each channel type and unit, with **Auto** and **Auto all**, as in a stream plot. Refer to [Set the lane scale](#set-the-lane-scale). **Auto** uses all traces of the type, on all pages. A trace with **fit** on does not use the scale.
+
+The stream plot keeps the connection and the filters. If you disconnect the stream, the lane stays in the combined plot, and it shows data again when the stream connects again.
 
 [Workspaces](settings.md#workspaces) save the combined plots.
 

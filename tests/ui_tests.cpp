@@ -9,6 +9,7 @@
 // Registered from main() via RegisterAppTests().
 
 #include "imgui.h"
+#include "imgui_internal.h"     // TempInputIsActive: a slider's text field
 #include "imgui_test_engine/imgui_te_engine.h"
 #include "imgui_test_engine/imgui_te_context.h"
 
@@ -16,6 +17,7 @@
 #include "filter.hpp"
 #include "fft.hpp"               // Psd (KissFFT-backed) under test
 #include "heatmap_image.hpp"     // heatmaps as one textured quad, under test
+#include "lane_scale.hpp"        // lane_scale::Saved, for the workspace scale round trip
 #include "remote_control.hpp"   // TCP control server under test (+ its rc_socket_t layer)
 #include "walkthrough.hpp"      // tour::g, the walkthrough's state (one inline object, shared with main.cpp)
 #include "xdf_player.hpp"       // XdfPlayer::State, for the replay test
@@ -222,6 +224,11 @@ extern bool lslViewerStreamProbe(const char* name, bool& anchored, unsigned long
 struct StreamProbeView { bool found = false, anchored = false; unsigned long long dropouts = 0; double gapSec = 0.0;
                          double edge = 0.0, newest = 0.0, dt = 0.0, rate = 0.0, speed = 0.0; };
 extern bool lslViewerChannelGain(const char* name, int channel, float& gain);
+// A stream plot's scale bar (shown, its text) and the (type, scale) of each lane scale group.
+extern bool lslViewerScaleProbe(const char* name, bool& barShown, std::string& barLabel,
+                                std::vector<std::pair<std::string, float>>& groups);
+// The summary bins a fit of a connected stream reads for plot x range [tMin, tMax]; -1: no stream.
+extern int lslViewerFitSpanBins(const char* name, double tMin, double tMax);
 static StreamProbeView streamProbe(const char* name) {
     StreamProbeView p;
     p.found = lslViewerStreamProbe(name, p.anchored, p.dropouts, p.gapSec, p.edge, p.newest, p.dt, p.rate, p.speed);
@@ -251,6 +258,10 @@ static int openSpectra(std::string* newest = nullptr, const char* prefix = "Spec
 // sources or -1 (not connected), -2 (channel missing), -3 (waiting for data).
 extern void lslViewerCombinedProbe(int& id, std::vector<std::string>& ticks, std::vector<int>& state, int& groups);
 extern void lslViewerCombinedEdges(std::vector<std::vector<double>>& edges);
+extern void lslViewerCombinedScales(bool& barShown, std::string& barLabel, std::vector<std::pair<std::string, float>>& scales);
+// The scales a combined plot gives groups of (type, unit) when its workspace held these unit-only keys.
+extern std::vector<float> lslViewerSeedCombinedScales(const std::vector<std::pair<std::string, float>>& stored,
+                                                      const std::vector<std::pair<std::string, std::string>>& groups);
 struct CombinedProbeView { int id = 0, groups = 0; std::vector<std::string> ticks; std::vector<int> state; };
 static CombinedProbeView combinedProbe() {
     CombinedProbeView p;
@@ -278,12 +289,33 @@ static void combinedAdd(ImGuiTestContext* ctx, ImGuiWindow* cfg, const char* str
     ctx->ItemClick("Add selected");
     ctx->Yield(2);
 }
+// Disconnects a stream the way a user does it: Disconnect in the right-click menu of its plot's tab
+// (or title bar, when floating). Stream plots have no close button.
+static void disconnectStream(ImGuiTestContext* ctx, const char* name) {
+    ImGuiWindow* w = ctx->GetWindowByRef((std::string("//") + name).c_str());
+    IM_CHECK(w != nullptr);
+    IM_CHECK(!w->HasCloseButton);
+    const ImRect r = w->DockIsActive ? w->DC.DockTabItemRect : w->TitleBarRect();
+    ctx->MouseMoveToPos(r.GetCenter());
+    ctx->MouseClick(ImGuiMouseButton_Middle);           // closes a closable docked tab
+    ctx->Yield(2);
+    IM_CHECK(w->WasActive);
+    ctx->MouseClick(ImGuiMouseButton_Right);
+    ctx->Yield();
+    ctx->SetRef("//$FOCUSED");
+    ctx->ItemClick("Disconnect");
+    ctx->Yield(2);
+}
 
 extern std::string lslViewerAppSettingsOnly(const std::string& ini);
 extern std::string lslViewerLayoutOnly(const std::string& ini);
 extern int  lslViewerPageSlice(const std::vector<int>& enabled, int pageSize, int page, std::vector<int>& out);
 extern std::string lslViewerSerializePaging(bool paginate, int pageSize, int page, int nch);
 extern void lslViewerParsePaging(const std::string& payload, bool& paginate, int& pageSize, int& page, int& nch);
+extern std::string lslViewerSerializeScales(const std::vector<lane_scale::Saved>& groups);
+extern void lslViewerParseScales(const std::string& payload, std::vector<lane_scale::Saved>& groups, float& legacyGain);
+extern std::vector<float> lslViewerRestoreScales(const std::string& payload, const std::vector<std::string>& types,
+                                                 const std::vector<std::string>& units);
 
 // The Y tick labels of a stream window's lane plot (stacked or raster) as drawn last frame,
 // top lane first, without the "(1.5x)" gain suffix: an earlier test may have changed gains.
@@ -579,6 +611,44 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         IM_CHECK_EQ(n, 16);
         IM_CHECK_EQ(p, 0);
         IM_CHECK_EQ(nch, 32);
+
+        // Lane scales. An old payload's one "gain=" applies to every type unless it is the old
+        // default, which the defaults per type replace.
+        std::vector<lane_scale::Saved> sv;
+        float lg = -1.0f;
+        lslViewerParseScales(old, sv, lg);
+        IM_CHECK(sv.empty());
+        IM_CHECK_EQ(lg, 0.0f);
+        lslViewerParseScales("hist=10.000 gain=40.000 nch=0", sv, lg);
+        IM_CHECK_EQ(lg, 40.0f);
+        const std::string ns = lslViewerSerializeScales({{"EEG", "microvolts", 120.0f}, {"my type", "\xc2\xb5V", 2.5f}});
+        IM_CHECK(ns.find(" gain=") == std::string::npos);
+        lslViewerParseScales(ns, sv, lg);
+        IM_CHECK_EQ(lg, 0.0f);
+        IM_CHECK_EQ((int)sv.size(), 2);
+        if (sv.size() == 2) {
+            IM_CHECK_STR_EQ(sv[0].type.c_str(), "EEG");
+            IM_CHECK(std::fabs(sv[0].scale - 120.0f) < 1e-3f);
+            IM_CHECK_STR_EQ(sv[1].type.c_str(), "my type");
+            IM_CHECK_STR_EQ(sv[1].unit.c_str(), "\xc2\xb5V");
+        }
+        lslViewerParsePaging(ns, pg, n, p, nch);                         // and the fields after it still read
+        IM_CHECK(pg);
+
+        // Restored into a plot: a saved scale applies to its (type, unit) only; the others take
+        // their defaults, or a fit (0) without one. An old "gain=" applies to every group.
+        const std::vector<std::string> ty = {"EEG", "EOG", "EEG", ""}, un = {"microvolts", "microvolts", "microvolts", "V"};
+        std::vector<float> rs = lslViewerRestoreScales(ns, ty, un);
+        IM_CHECK_EQ((int)rs.size(), 3);
+        if (rs.size() == 3) {
+            IM_CHECK(std::fabs(rs[0] - 120.0f) < 1e-3f);   // EEG uV: saved
+            IM_CHECK(std::fabs(rs[1] - 1000.0f) < 1e-3f);  // EOG uV: default
+            IM_CHECK_EQ(rs[2], 0.0f);                      // untyped V: fitted to the data
+        }
+        rs = lslViewerRestoreScales("hist=10.000 gain=40.000 nch=0", ty, un);
+        IM_CHECK(rs.size() == 3 && rs[0] == 40.0f && rs[1] == 40.0f && rs[2] == 40.0f);
+        rs = lslViewerRestoreScales(old, ty, un);                         // the old default: new defaults
+        IM_CHECK(rs.size() == 3 && rs[0] == 150.0f && rs[1] == 1000.0f && rs[2] == 0.0f);
 
         lslViewerParsePaging("pg=1 pgn=0 pgi=-4", pg, n, p, nch);       // hand-edited: clamped
         IM_CHECK_EQ(n, 1);
@@ -991,7 +1061,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         IM_CHECK(waitFor([] { const auto p = replayProbe(); return p.state == (int)State::playing && p.shown == 2; }, 15.0));
         waitFor([] { return false; }, 1.0);
         shot();
-        ctx->WindowClose("//ReplayTestSine");
+        disconnectStream(ctx, "ReplayTestSine");
         waitFor([] { return replayProbe().shown == 1; }, 3.0);
         ctx->MenuCheck("//##MainMenuBar/View/Pause display");
         shot();
@@ -1062,7 +1132,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         CombinedRecord r;
         r.id = 7; r.title = "EEG + chirp: 50% | left";
         r.view = "hist=12.000 stk=1 lw=1.50";
-        r.unitScale = {{"microvolts", 150.0f}, {"a.u. (x|y)", 0.25f}};
+        r.unitScale = {{"microvolts", 150.0f}, {"a.u. (x|y)", 0.25f}, {"EEG\x1fmicrovolts", 120.0f}};
         TraceRef a;
         a.streamKey = "amp 1 serial|EEG amplifier"; a.channel = 3; a.label = "Cz"; a.filtered = true;
         TraceRef b;
@@ -1076,9 +1146,23 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         IM_CHECK_EQ(q.id, 7);
         IM_CHECK_STR_EQ(q.title.c_str(), r.title.c_str());
         IM_CHECK_STR_EQ(q.view.c_str(), r.view.c_str());
-        IM_CHECK_EQ((int)q.unitScale.size(), 2);
+        IM_CHECK_EQ((int)q.unitScale.size(), 3);
         IM_CHECK_STR_EQ(q.unitScale[1].first.c_str(), "a.u. (x|y)");
         IM_CHECK(std::fabs(q.unitScale[1].second - 0.25f) < 1e-6f);
+        IM_CHECK_STR_EQ(q.unitScale[2].first.c_str(), "EEG\x1fmicrovolts");   // type, 0x1F, unit
+        IM_CHECK(std::fabs(q.unitScale[2].second - 120.0f) < 1e-6f);
+
+        // An old workspace's unit-only scales seed the new (type, unit) entries, except the old
+        // 150 uV default: EOG gets its own default. A new type of a seeded unit gets that seed.
+        const std::vector<float> seeded = lslViewerSeedCombinedScales(
+            {{"microvolts", 150.0f}, {"V", 2.0f}}, {{"EEG", "microvolts"}, {"EOG", "microvolts"}, {"", "V"}, {"EMG", "V"}});
+        IM_CHECK_EQ((int)seeded.size(), 4);
+        if (seeded.size() == 4) {
+            IM_CHECK(std::fabs(seeded[0] - 150.0f) < 1e-3f);
+            IM_CHECK(std::fabs(seeded[1] - 1000.0f) < 1e-3f);
+            IM_CHECK(std::fabs(seeded[2] - 2.0f) < 1e-6f);
+            IM_CHECK(std::fabs(seeded[3] - 2.0f) < 1e-6f);
+        }
         IM_CHECK_EQ((int)q.traces.size(), 2);
         IM_CHECK_STR_EQ(q.traces[0].streamKey.c_str(), a.streamKey.c_str());
         IM_CHECK_STR_EQ(q.traces[0].streamName.c_str(), "EEG amplifier");   // shown until it connects
@@ -1130,7 +1214,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         IM_CHECK_EQ(p.groups, 2);                                      // one read per stream
         ctx->CaptureScreenshotWindow(w->ID, ImGuiCaptureFlags_HideMouseCursor);
 
-        ctx->WindowClose("//MockChirp");                               // closing the window disconnects
+        disconnectStream(ctx, "MockChirp");
         ctx->SleepNoSkip(1.0f, 1.0f / 30.0f);
         p = combinedProbe();
         IM_CHECK_EQ((int)p.ticks.size(), 2);
@@ -1313,8 +1397,8 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         else           IM_CHECK_GT(lateMax, 20.0 / 1000.0);        // 500 ppm: 30 ms a minute
 
         ctx->WindowClose(w->ID);
-        ctx->WindowClose("//AlignRef");                  // disconnect before the outlets go
-        ctx->WindowClose("//AlignFast");
+        disconnectStream(ctx, "AlignRef");               // disconnect before the outlets go
+        disconnectStream(ctx, "AlignFast");
         ctx->Yield(3);
     };
 
@@ -1466,7 +1550,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         ctx->CaptureScreenshotWindow("//MockEEG", ImGuiCaptureFlags_HideMouseCursor);
     };
 
-    // Per-channel gain: EOG blow-out, then the Auto-gain fix. Best run with a
+    // Lane scales: MockEEG at the default EEG and EOG scales, then after Auto all. Best run with a
     // small channel count: python tools/lsl_test_streams.py --streams eeg --eeg-channels 8
     t = IM_REGISTER_TEST(e, "ui", "capture_eog_gain");
     t->TestFunc = [](ImGuiTestContext* ctx) {
@@ -1485,9 +1569,8 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         ctx->ItemCheck("High-pass");
         ctx->SleepNoSkip(5.0f, 1.0f / 30.0f);
 
-        ctx->ItemOpen("Channel gains");
         ctx->CaptureScreenshotWindow("//MockEEG", ImGuiCaptureFlags_HideMouseCursor); // before
-        ctx->ItemClick("Auto");
+        ctx->ItemClick("Auto all");
         ctx->Yield(3);
         ctx->CaptureScreenshotWindow("//MockEEG", ImGuiCaptureFlags_HideMouseCursor); // after
     };
@@ -1890,8 +1973,8 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         ImGuiTestItemInfo cfg = ctx->WindowInfo((std::string(ref) + "/cfg").c_str());
         IM_CHECK(cfg.Window != nullptr);
         ctx->SetRef(cfg.Window);
-        ctx->ComboClick("stream/ReplayErpSine");
-        ctx->ComboClick("trigger/ReplayErpMarkers");
+        ctx->ComboClick("##stream/ReplayErpSine");
+        ctx->ComboClick("##trigger/ReplayErpMarkers");
         ctx->Yield(2);
         ErpProbeView p = erpProbe();
         IM_CHECK_STR_EQ(p.stream.c_str(), "ReplayErpSine");
@@ -1961,7 +2044,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         IM_CHECK_EQ(p.dropouts, 1ull);
         IM_CHECK(p.gapSec > 1.45 && p.gapSec < 1.55);
 
-        ctx->WindowClose("//GapInPullTest");             // disconnect before the outlet goes
+        disconnectStream(ctx, "GapInPullTest");          // disconnect before the outlet goes
         ctx->Yield(3);
     };
 
@@ -2113,13 +2196,13 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         ctx->LogInfo("%s: shown rate %.2f .. %.2f Hz", kName, lo, hi);
         IM_CHECK(lo > 998.0 && hi < 1002.0);              // within 0.2% of 1 kHz
         IM_CHECK_LT(hi - lo, 1.0);                        // and steady to read
-        ctx->WindowClose("//RateTest");
+        disconnectStream(ctx, "RateTest");
         ctx->Yield(3);
     };
 
-    // One stream that mixes EEG (100 uV) with a microphone input (+/- 600000 uV), as some amps
-    // do. Auto-gain must bring both to the lane: the microphone needs a gain near 1e-4.
-    t = IM_REGISTER_TEST(e, "stream", "auto_gain_wide");
+    // Two streams with one name get separate plots ("DupName" and "DupName #2"). A click on each
+    // rail row must focus that stream's plot, not the first plot with the name.
+    t = IM_REGISTER_TEST(e, "stream", "duplicate_names_focus");
     t->TestFunc = [](ImGuiTestContext* ctx) {
         auto waitFor = [&](auto pred, double seconds) {   // wall clock: LSL runs on the real one
             const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
@@ -2129,13 +2212,68 @@ void RegisterAppTests(ImGuiTestEngine* e) {
             }
             return pred();
         };
-        const char* kName = "GainWide";
+        const char* kName = "DupName";
+        lsl::stream_outlet a(lsl::stream_info(kName, "EEG", 1, 100.0, lsl::cf_float32, "dupname-a"));
+        lsl::stream_outlet b(lsl::stream_info(kName, "EEG", 1, 100.0, lsl::cf_float32, "dupname-b"));
+        lslViewerRequestConnect("dupname-a");
+        IM_CHECK(waitFor([&] { return a.have_consumers(); }, 15.0));
+        lslViewerRequestConnect("dupname-b");
+        IM_CHECK(waitFor([&] { return b.have_consumers(); }, 15.0));
+        IM_CHECK(waitFor([&] { return ctx->GetWindowByRef("//DupName #2") != nullptr; }, 5.0));
+
+        ImGuiTestItemInfo list = ctx->WindowInfo("//Streams/##streamlist");
+        IM_CHECK(list.Window != nullptr);
+        auto focusVia = [&](lsl::stream_outlet& o) -> std::string {
+            ctx->ItemClick(ctx->GetID((o.info().uid() + "/###r").c_str(), list.ID));
+            ctx->Yield(2);
+            ImGuiWindow* nw = ImGui::GetCurrentContext()->NavWindow;
+            return nw ? std::string(nw->RootWindow->Name) : std::string();
+        };
+        const std::string fa = focusVia(a), fb = focusVia(b);
+        ctx->LogInfo("focused '%s' then '%s'", fa.c_str(), fb.c_str());
+        IM_CHECK(fa != fb);
+        IM_CHECK(fa.ends_with("###DupName") || fa.ends_with("###DupName #2"));
+        IM_CHECK(fb.ends_with("###DupName") || fb.ends_with("###DupName #2"));
+
+        disconnectStream(ctx, "DupName #2");
+        disconnectStream(ctx, "DupName");
+        ctx->Yield(3);
+    };
+
+    // Lane scales per channel type and unit. One stream with 20 EEG channels (one railed) over two
+    // pages, an EOG channel and an untyped channel in volts (in an EEG stream). EEG and EOG start at their defaults,
+    // the volt channel is fitted to its first data, and Auto fits each type over all pages. The
+    // scale bar shows only on a page drawn at one scale. Sliders take a typed value on a
+    // double-click, and the click does not move the value.
+    t = IM_REGISTER_TEST(e, "stream", "auto_scale_groups");
+    t->TestFunc = [](ImGuiTestContext* ctx) {
+        auto waitFor = [&](auto pred, double seconds) {   // wall clock: LSL runs on the real one
+            const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+            while (!pred() && std::chrono::steady_clock::now() < end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                ctx->Yield();
+            }
+            return pred();
+        };
+        const char* kName = "ScaleGroups";
+        constexpr int    kEeg = 20, kC = kEeg + 3;
         constexpr double kRate = 250.0;
-        constexpr float kEeg = 100.0f, kMic = 600000.0f;
-        lsl::stream_outlet out(lsl::stream_info(kName, "EEG", 2, kRate, lsl::cf_float32, "gaintest-wide"));
-        lslViewerRequestConnect("gaintest-wide");
+        lsl::stream_info info(kName, "EEG", kC, kRate, lsl::cf_float32, "scaletest-groups");
+        lsl::xml_element chns = info.desc().append_child("channels");
+        for (int c = 0; c < kC; ++c) {
+            lsl::xml_element ch = chns.append_child("channel");
+            const std::string lab = c < kEeg ? "E" + std::to_string(c) : c == kEeg ? "EOG" : c == kEeg + 1 ? "AUX" : "TRIG";
+            ch.append_child_value("label", lab);
+            ch.append_child_value("unit", c <= kEeg ? "microvolts" : "V");
+            ch.append_child_value("type", c < kEeg ? "EEG" : c == kEeg ? "EOG" : c == kEeg + 1 ? "" : "TRIG");
+        }
+        lsl::stream_outlet out(info);
+        lslViewerRequestConnect("scaletest-groups");
         IM_CHECK(waitFor([&] { return streamProbe(kName).found && out.have_consumers(); }, 15.0));
         std::vector<float> v;
+        // EEG: 50 uV on page 1 (E0-E15); 100 uV on page 2 (E16-E18), and E19 railed at 5000 uV.
+        // The 90th percentile of the 20 is 100 uV: a fit of page 1 only gives 50, the maximum 5000.
+        auto amp = [](int c) { return c == kEeg - 1 ? 5000.0f : c >= 16 ? 100.0f : 50.0f; };
         const auto start = std::chrono::steady_clock::now();
         long long sent = 0;
         auto pushDue = [&] {
@@ -2143,38 +2281,148 @@ void RegisterAppTests(ImGuiTestEngine* e) {
             v.clear();
             for (; (double)sent / kRate <= el; ++sent) {
                 const double ph = 6.283185307179586 * (double)sent / kRate;
-                v.push_back(kEeg * (float)std::sin(10.0 * ph));
-                v.push_back(kMic * (float)std::sin(3.0 * ph));
+                for (int c = 0; c < kEeg; ++c) v.push_back(amp(c) * (float)std::sin(10.0 * ph + c));
+                v.push_back(300.0f * (float)std::sin(3.0 * ph));   // EOG, uV
+                v.push_back(2.0f * (float)std::sin(2.0 * ph));     // AUX, V
+                v.push_back(sent % 250 < 5 ? 5.0f : 0.0f);         // TRIG: 5 V for 20 ms each second
             }
             if (!v.empty()) out.push_chunk_multiplexed(v.data(), v.size());
         };
-        IM_CHECK(waitFor([&] { pushDue(); return (double)sent / kRate > 3.0; }, 10.0));
+        auto pump = [&](double s) { waitFor([&] { pushDue(); return false; }, s); };
+        bool bar = false; std::string label; std::vector<std::pair<std::string, float>> groups;
+        auto probe = [&] { return lslViewerScaleProbe(kName, bar, label, groups) && groups.size() == 4; };
+        auto scaleOf = [&](int g) { return groups.size() == 4 ? groups[(std::size_t)g].second : -1.0f; };
 
-        ctx->WindowFocus("//GainWide"); ctx->Yield(2);
-        ImGuiTestItemInfo cfg = ctx->WindowInfo("//GainWide/cfg");
+        ctx->WindowFocus("//ScaleGroups"); ctx->Yield(2);
+        ImGuiTestItemInfo cfg = ctx->WindowInfo("//ScaleGroups/cfg");
         IM_CHECK(cfg.Window != nullptr);
         ctx->SetRef(cfg.Window);
         ctx->ItemOpen("Display");
         ctx->ItemUncheck("High-pass");       // keep the sines as sent
+        // The volt channel has no default: it is fitted after 4 s of data, to 2 V / 0.4.
+        IM_CHECK(waitFor([&] { pushDue(); return probe() && scaleOf(2) > 0.0f && scaleOf(3) > 0.0f; }, 10.0));
+        ctx->LogInfo("%s: defaults %.4g uV (EEG), %.4g uV (EOG), first fit %.4g V", kName, scaleOf(0), scaleOf(1), scaleOf(2));
+        IM_CHECK_STR_EQ(groups[0].first.c_str(), "EEG");
+        IM_CHECK_STR_EQ(groups[1].first.c_str(), "EOG");
+        IM_CHECK_STR_EQ(groups[2].first.c_str(), "");      // untyped: no default from the stream type
+        IM_CHECK(std::fabs(scaleOf(0) - 150.0f) < 1e-3f);
+        IM_CHECK(std::fabs(scaleOf(1) - 1000.0f) < 1e-3f);
+        IM_CHECK(scaleOf(2) > 4.0f && scaleOf(2) < 5.5f);
+        // The trigger pulses in about 2% of the time: fitted to its 5 V peaks, not to its idle 0 V,
+        // and from 0, so its pulses reach 0.4 of a lane and stay in it: 5 V / 0.4.
+        ctx->LogInfo("%s: trigger first fit %.4g V", kName, scaleOf(3));
+        IM_CHECK(scaleOf(3) > 11.5f && scaleOf(3) < 13.5f);
+        // Page 1 is EEG only, at gain 1: one scale, so the bar shows it.
+        IM_CHECK(bar);
+        IM_CHECK_STR_EQ(label.c_str(), "150 \xc2\xb5V");
+
+        // Auto on page 1 fits EEG from all 20 channels, on both pages: 100 uV / 0.4.
+        ctx->ItemClick("Auto all");
+        pump(0.2);
+        IM_CHECK(probe());
+        ctx->LogInfo("%s: Auto all: %.4g uV (EEG), %.4g uV (EOG), %.4g V; bar '%s'", kName, scaleOf(0), scaleOf(1),
+                     scaleOf(2), label.c_str());
+        IM_CHECK(scaleOf(0) > 225.0f && scaleOf(0) < 270.0f);   // not 125 (page 1) or 12500 (max)
+        IM_CHECK(scaleOf(1) > 650.0f && scaleOf(1) < 800.0f);   // 300 uV / 0.4
+        IM_CHECK(scaleOf(2) > 4.0f && scaleOf(2) < 5.5f);
+        IM_CHECK(scaleOf(3) > 11.5f && scaleOf(3) < 13.5f);
+        IM_CHECK(bar);
+        IM_CHECK(label.find("\xc2\xb5V") != std::string::npos);
+
+        // A fit reads the bins under the plot's x range, and none for a range wholly before or
+        // after the data: a stalled stream in a locked or combined plot, or a pan past a paused
+        // head. The edge is the plot's right edge last frame, on the same time axis.
+        const double edge = streamProbe(kName).edge;
+        const int inView = lslViewerFitSpanBins(kName, edge - 2.0, edge);
+        ctx->LogInfo("%s: fit bins %d in view, %d after the data, %d before it", kName, inView,
+                     lslViewerFitSpanBins(kName, edge + 30.0, edge + 40.0), lslViewerFitSpanBins(kName, edge - 1e6, edge - 1e6 + 10.0));
+        IM_CHECK_GT(inView, 2);
+        IM_CHECK_EQ(lslViewerFitSpanBins(kName, edge + 30.0, edge + 40.0), 0);
+        IM_CHECK_EQ(lslViewerFitSpanBins(kName, edge - 1e6, edge - 1e6 + 10.0), 0);
+
+        // Page 2 mixes EEG, EOG and volts: no single scale, so no bar.
+        ctx->ItemOpen("Channels");
+        ctx->ItemClick("##pgnext");
+        pump(0.2);
+        IM_CHECK(probe());
+        IM_CHECK(!bar);
+        ctx->ItemClick("##pgprev");
+        pump(0.2);
+        IM_CHECK(probe() && bar);
+
+        // A channel gain makes its lane differ from the bar: no bar. Dragging the gain keeps the
+        // old feel: 100 px from 1x is about 0.04 decades (1.1x).
         ctx->ItemOpen("Channel gains");
-        ctx->ItemClick("Auto");
-        waitFor([&] { pushDue(); return false; }, 0.2);   // a few frames for Auto to measure and apply
-        float gEeg = 0.0f, gMic = 0.0f;
-        IM_CHECK(lslViewerChannelGain(kName, 0, gEeg) && lslViewerChannelGain(kName, 1, gMic));
-        ctx->LogInfo("%s: auto gains %.4g (EEG) and %.4g (mic)", kName, gEeg, gMic);
-        // Auto puts the amplitude at 0.4 lane height (150 uV a lane): 0.6 and 1e-4.
-        IM_CHECK(gEeg > 0.4f && gEeg < 0.9f);
-        IM_CHECK(gMic > 0.5e-4f && gMic < 2e-4f);
-        IM_CHECK_GT(gEeg / gMic, 3000.0f);
-        // Dragging the gain keeps the old feel: 100 px from 1x is about 0.04 decades (1.1x).
+        ctx->ItemDragWithDelta("$$0/E0", ImVec2(100.0f, 0.0f));
+        pump(0.1);
+        float g0 = 0.0f;
+        IM_CHECK(lslViewerChannelGain(kName, 0, g0));
+        ctx->LogInfo("%s: gain %.4g after a 100 px drag from 1x", kName, g0);
+        IM_CHECK(g0 > 1.03f && g0 < 1.2f);
+        IM_CHECK(probe() && !bar);
         ctx->ItemClick("Reset");
-        ctx->ItemDragWithDelta("$$0/ch 0", ImVec2(100.0f, 0.0f));
+        pump(0.1);
+        IM_CHECK(probe() && bar);
+
+        // A double-click on a slider opens its text field and leaves the value where it was.
+        const float hist = ctx->ItemReadAsFloat("History (s)");
+        ctx->ItemDoubleClick("History (s)");
         ctx->Yield(2);
-        IM_CHECK(lslViewerChannelGain(kName, 0, gEeg));
-        ctx->LogInfo("%s: gain %.4g after a 100 px drag from 1x", kName, gEeg);
-        IM_CHECK(gEeg > 1.03f && gEeg < 1.2f);
+        IM_CHECK(ImGui::TempInputIsActive(ctx->ItemInfo("History (s)").ID));
+        ctx->KeyPress(ImGuiKey_Escape);
+        ctx->Yield(2);
+        IM_CHECK_EQ(ctx->ItemReadAsFloat("History (s)"), hist);
+        ctx->ItemDoubleClick("History (s)");
+        ctx->KeyCharsReplaceEnter("7");
+        ctx->Yield(2);
+        IM_CHECK_EQ(ctx->ItemReadAsFloat("History (s)"), 7.0f);
+        ctx->ItemInputValue("History (s)", hist);
+
+        // A combined plot groups its scales the same way, starts them at the same defaults, and
+        // shows its scale bar by the same rule.
+        ctx->MenuClick("//##MainMenuBar/View/New combined plot");
+        ctx->Yield(3);
+        ImGuiWindow* cw = newestCombinedWindow();
+        IM_CHECK_RETV(cw != nullptr, );
+        ctx->SetRef(cw);
+        ImGuiTestItemInfo ccfg = ctx->WindowInfo("cfg");
+        IM_CHECK_RETV(ccfg.Window != nullptr, );
+        combinedAdd(ctx, ccfg.Window, kName, "E0");
+        combinedAdd(ctx, ccfg.Window, kName, "E1");
+        pump(0.2);
+        bool cbar = false; std::string clabel; std::vector<std::pair<std::string, float>> cs;
+        lslViewerCombinedScales(cbar, clabel, cs);
+        IM_CHECK_EQ((int)cs.size(), 1);
+        IM_CHECK(cs.size() == 1 && std::fabs(cs[0].second - 150.0f) < 1e-3f);
+        IM_CHECK(cbar);
+        IM_CHECK_STR_EQ(clabel.c_str(), "150 \xc2\xb5V");
+        combinedAdd(ctx, ccfg.Window, kName, "EOG");
+        pump(0.2);
+        lslViewerCombinedScales(cbar, clabel, cs);
+        IM_CHECK_EQ((int)cs.size(), 2);
+        IM_CHECK(!cbar);                                   // EEG and EOG lanes: no single scale
+        ctx->SetRef(ccfg.Window);
+        ctx->ItemOpen("Display");
+        ctx->ItemClick("Auto all");
+        pump(0.2);
+        lslViewerCombinedScales(cbar, clabel, cs);
+        ctx->LogInfo("combined: Auto all: %.4g (EEG), %.4g (EOG)", cs.size() == 2 ? cs[0].second : -1.0f,
+                     cs.size() == 2 ? cs[1].second : -1.0f);
+        IM_CHECK(cs.size() == 2 && cs[0].second > 110.0f && cs[0].second < 135.0f);   // E0, E1: 50 uV / 0.4
+        IM_CHECK(cs.size() == 2 && cs[1].second > 650.0f && cs[1].second < 800.0f);
+        ctx->WindowClose(cw->ID);
+        ctx->Yield(2);
+
+        // A typed scale is in the unit the control shows (uV here). No workspace save and load:
+        // a load replaces every window and the dock layout, which the tests after this one
+        // depend on (pages/workspace_roundtrip covers the restore).
+        ctx->SetRef(cfg.Window);
+        ctx->ItemInputValue("$$0/EEG##scale", 200.0f);
+        pump(0.1);
+        IM_CHECK(probe() && std::fabs(scaleOf(0) - 200.0f) < 0.5f);
+        ctx->ItemOpen("Display");
         ctx->ItemCheck("High-pass");
-        ctx->WindowClose("//GainWide");
+        disconnectStream(ctx, "ScaleGroups");
         ctx->Yield(3);
     };
 
@@ -2215,8 +2463,8 @@ void RegisterAppTests(ImGuiTestEngine* e) {
         ImGuiTestItemInfo cfg = ctx->WindowInfo((std::string(ref) + "/cfg").c_str());
         IM_CHECK(cfg.Window != nullptr);
         ctx->SetRef(cfg.Window);
-        ctx->ComboClick("stream/DriftErpTest");
-        ctx->ComboClick("trigger/DriftErpMarkers");
+        ctx->ComboClick("##stream/DriftErpTest");
+        ctx->ComboClick("##trigger/DriftErpMarkers");
         ctx->Yield(2);
         IM_CHECK_STR_EQ(erpProbe().stream.c_str(), "DriftErpTest");
         IM_CHECK_STR_EQ(erpProbe().trigger.c_str(), "DriftErpMarkers");
@@ -2269,7 +2517,7 @@ void RegisterAppTests(ImGuiTestEngine* e) {
             IM_CHECK_GT(lateHi - lateLo, 100.0);                            // 500 ppm over 9 min: ~270 ms
         }
         ctx->WindowClose(ref);
-        ctx->WindowClose("//DriftErpTest");               // disconnect before the outlets go
+        disconnectStream(ctx, "DriftErpTest");            // disconnect before the outlets go
         ctx->Yield(3);
     };
 
@@ -2479,8 +2727,8 @@ void RegisterAppTests(ImGuiTestEngine* e) {
                 return false;
             }
             if (!cfgOf(ref)) return false;
-            ctx->ComboClick("stream/MockEvoked");
-            ctx->ComboClick("trigger/MockEvokedMarkers");
+            ctx->ComboClick("##stream/MockEvoked");
+            ctx->ComboClick("##trigger/MockEvokedMarkers");
             ctx->ItemInputValue("match", "target");
             return true;
         };
